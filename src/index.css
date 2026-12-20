@@ -1,0 +1,79 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --studio-bg: #0b0c0f;
+    --studio-surface: #12141a;
+    --studio-elevated: #181b23;
+    --studio-border: rgba(255, 255, 255, 0.075);
+    --studio-accent: #d9a05b;
+    --studio-text: #f5f3ee;
+    --studio-muted: #929aa9;
+  }
+
+  html,
+  body {
+    background-color: var(--studio-bg);
+    color: var(--studio-text);
+    font-family:
+      "Inter",
+      "PingFang SC",
+      "Hiragino Sans GB",
+      "Microsoft YaHei UI",
+      "Microsoft YaHei",
+      system-ui,
+      -apple-system,
+      sans-serif;
+    overflow-x: hidden;
+  }
+
+  /* 精致的细滚动条，适合长指板与横向六线谱 */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: rgba(255, 255, 255, 0.02);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.14);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(217, 160, 91, 0.45);
+  }
+}
+
+.studio-shell-bg {
+  background-image:
+    radial-gradient(ellipse 80% 45% at 50% -10%, rgba(217, 160, 91, 0.085), transparent 70%),
+    radial-gradient(ellipse 50% 40% at 95% 20%, rgba(100, 149, 201, 0.04), transparent 65%);
+}
+
+.studio-card {
+  background: linear-gradient(180deg, rgba(22, 25, 33, 0.92) 0%, rgba(16, 18, 24, 0.96) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  box-shadow: 0 18px 42px -24px rgba(0, 0, 0, 0.72);
+}
+
+.font-mono-num {
+  font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes notePulseRing {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(1.65);
+    opacity: 0;
+  }
+}
+
+.animate-note-ring {
+  animation: notePulseRing 0.55s ease-out forwards;
+  transform-box: fill-box;
+  transform-origin: center;
+}
