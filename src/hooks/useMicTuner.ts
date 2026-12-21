@@ -101,12 +101,14 @@ export function useMicTuner(tuning: TuningPreset) {
   const rafRef = useRef<number | null>(null);
   const smoothedFreqRef = useRef<number | null>(null);
   const tuningRef = useRef<TuningPreset>(tuning);
+  const sessionIdRef = useRef<number>(0);
 
   useEffect(() => {
     tuningRef.current = tuning;
   }, [tuning]);
 
   const stop = useCallback(() => {
+    sessionIdRef.current += 1;
     if (rafRef.current !== null) {
       window.cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
@@ -130,6 +132,7 @@ export function useMicTuner(tuning: TuningPreset) {
 
   const start = useCallback(async () => {
     stop();
+    const mySession = sessionIdRef.current;
     if (!navigator.mediaDevices?.getUserMedia) {
       setStatus('error');
       setErrorMessage('当前浏览器不支持麦克风音频采集接口，请使用现代 Chrome / Edge 浏览器。');
@@ -147,6 +150,11 @@ export function useMicTuner(tuning: TuningPreset) {
           autoGainControl: false,
         },
       });
+      // 若在系统权限弹窗等待期间用户已关闭调音器或组件卸载，立刻释放麦克风轨，杜绝后台泄漏
+      if (sessionIdRef.current !== mySession) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       streamRef.current = stream;
 
       const AudioCtx =
@@ -220,6 +228,7 @@ export function useMicTuner(tuning: TuningPreset) {
 
       rafRef.current = window.requestAnimationFrame(loop);
     } catch (err) {
+      if (sessionIdRef.current !== mySession) return;
       setStatus('error');
       const msg =
         err instanceof Error && err.name === 'NotAllowedError'

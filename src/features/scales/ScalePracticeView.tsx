@@ -9,10 +9,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Eye, Layers, Play, Repeat, Square, Volume2 } from 'lucide-react';
 import { Fretboard, type FretboardMarker } from '../../components/Fretboard';
+import { StudioSelect, type StudioSelectOption } from '../../components/StudioSelect';
 import { guitarAudio } from '../../core/audio-engine';
 import {
   formatFrequency,
   getRootById,
+  mod12,
   ROOT_OPTIONS,
 } from '../../core/music-theory';
 import {
@@ -69,6 +71,12 @@ export const ScalePracticeView: React.FC<ScalePracticeViewProps> = ({
 
   const timerRef = useRef<number | null>(null);
   const stepIndexRef = useRef<number>(0);
+  const liveConfigRef = useRef({
+    bpm,
+    loopOn,
+    metronomeOn,
+    playSequence: [] as ReturnType<typeof buildScalePlaySequence>,
+  });
 
   // 外部跨模块跳转（如五度圈一键同步音阶）时更新选中主音与音阶
   useEffect(() => {
@@ -148,6 +156,10 @@ export const ScalePracticeView: React.FC<ScalePracticeViewProps> = ({
     [activePositions, sequencePattern],
   );
 
+  useEffect(() => {
+    liveConfigRef.current = { bpm, loopOn, metronomeOn, playSequence };
+  }, [bpm, loopOn, metronomeOn, playSequence]);
+
   const stopPlayback = useCallback(() => {
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
@@ -174,53 +186,70 @@ export const ScalePracticeView: React.FC<ScalePracticeViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rootId, scaleId, positionMode, tuning.id]);
 
+  const playNextStep = useCallback(() => {
+    const { bpm: curBpm, loopOn: curLoop, metronomeOn: curMetro, playSequence: curSeq } =
+      liveConfigRef.current;
+    if (curSeq.length === 0) {
+      stopPlayback();
+      return;
+    }
+    if (stepIndexRef.current >= curSeq.length) {
+      if (curLoop) {
+        stepIndexRef.current = 0;
+      } else {
+        stopPlayback();
+        return;
+      }
+    }
+    const note = curSeq[stepIndexRef.current];
+    if (!note) return;
+
+    const stepSec = 60 / curBpm / 2;
+    guitarAudio.playGuitarNote({
+      midi: note.midi,
+      duration: Math.max(0.28, stepSec * 1.15),
+      velocity: note.tone.interval.role === 'root' ? 0.94 : 0.8,
+    });
+
+    if (curMetro && stepIndexRef.current % 2 === 0) {
+      guitarAudio.playMetronomeClick(stepIndexRef.current % 8 === 0);
+    }
+
+    setActiveCellKey(`${note.stringNumber}-${note.fret}`);
+    stepIndexRef.current += 1;
+  }, [stopPlayback]);
+
+  // 播放中调整 BPM 时即时更新步进频率
+  useEffect(() => {
+    if (!isPlaying) return;
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+    }
+    const stepMs = (60 / bpm / 2) * 1000;
+    timerRef.current = window.setInterval(playNextStep, stepMs);
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [isPlaying, bpm, playNextStep]);
+
   const startPlayback = useCallback(() => {
     if (playSequence.length === 0) return;
     stopPlayback();
     guitarAudio.ensureContext();
-    setIsPlaying(true);
+    liveConfigRef.current = { bpm, loopOn, metronomeOn, playSequence };
     stepIndexRef.current = 0;
+    setIsPlaying(true);
+    playNextStep();
+  }, [playSequence, bpm, loopOn, metronomeOn, stopPlayback, playNextStep]);
 
-    // 按八分音符速度驱动，手感最贴近实战音阶爬格子
-    const stepMs = (60 / bpm / 2) * 1000;
-
-    const tick = () => {
-      const idx = stepIndexRef.current;
-      if (idx >= playSequence.length) {
-        if (loopOn) {
-          stepIndexRef.current = 0;
-        } else {
-          stopPlayback();
-          return;
-        }
-      }
-      const note = playSequence[stepIndexRef.current];
-      if (!note) return;
-
-      const stepSec = stepMs / 1000;
-      guitarAudio.playGuitarNote({
-        midi: note.midi,
-        duration: Math.max(0.28, stepSec * 1.15),
-        velocity: note.tone.interval.role === 'root' ? 0.94 : 0.8,
-      });
-
-      if (metronomeOn && stepIndexRef.current % 2 === 0) {
-        guitarAudio.playMetronomeClick(stepIndexRef.current % 8 === 0);
-      }
-
-      setActiveCellKey(`${note.stringNumber}-${note.fret}`);
-      stepIndexRef.current += 1;
-    };
-
-    tick();
-    timerRef.current = window.setInterval(tick, stepMs);
-  }, [playSequence, bpm, loopOn, metronomeOn, stopPlayback]);
-
-  // 试听音阶构成音单音
+  // 试听音阶构成音单音（按相对主音自然上行，避免如 A→C 反而下跳八度）
   const handlePlaySingleTone = (pitchClass: number) => {
-    // 落在中音区 C4 附近（MIDI 60..71）
-    const midi = 60 + pitchClass;
-    guitarAudio.playGuitarNote({ midi, duration: 1.4, velocity: 0.88 });
+    const baseMidi = 57 + mod12(root.pitchClass - 9); // 落在 A3..G#4 舒适吉他中音区
+    const offset = mod12(pitchClass - root.pitchClass);
+    guitarAudio.playGuitarNote({ midi: baseMidi + offset, duration: 1.4, velocity: 0.88 });
   };
 
   return (
@@ -426,28 +455,33 @@ export const ScalePracticeView: React.FC<ScalePracticeViewProps> = ({
             </button>
 
             {/* 单弦横向 */}
-            <select
-              aria-label="单弦横向音阶练习"
+            <StudioSelect
+              ariaLabel="单弦横向音阶练习"
               value={positionMode.startsWith('single-') ? positionMode : ''}
-              onChange={(e) => {
-                const val = e.target.value;
-                setPositionMode(val ? (val as FretboardPositionMode) : 'full');
-              }}
-              className={`rounded-lg border px-2.5 py-1.5 text-xs outline-none cursor-pointer transition ${
-                positionMode.startsWith('single-')
-                  ? 'border-[#D9A05B] bg-[#D9A05B]/15 text-[#F6D39B] font-medium'
-                  : 'border-white/[0.08] bg-[#0F1117] text-[#C6CDD9] focus:border-[#D9A05B]'
-              }`}
-            >
-              <option value="" className="bg-[#12141A] text-[#F5F3EE]">
-                {positionMode.startsWith('single-') ? '退出单弦（回到全指板）' : '单弦横向...'}
-              </option>
-              {[1, 2, 3, 4, 5, 6].map((s) => (
-                <option key={s} value={`single-${s}`} className="bg-[#12141A] text-[#F5F3EE]">
-                  仅第 {s} 弦横向
-                </option>
-              ))}
-            </select>
+              onChange={(val) =>
+                setPositionMode(val ? (val as FretboardPositionMode) : 'full')
+              }
+              tone={positionMode.startsWith('single-') ? 'accent' : 'default'}
+              menuMinWidth={195}
+              className="!rounded-lg"
+              options={
+                [
+                  {
+                    value: '',
+                    label: positionMode.startsWith('single-')
+                      ? '退出单弦（回到全指板）'
+                      : '全指板（未限单弦）',
+                    triggerLabel: positionMode.startsWith('single-')
+                      ? '单弦横向'
+                      : '单弦横向...',
+                  },
+                  ...[1, 2, 3, 4, 5, 6].map((s) => ({
+                    value: `single-${s}`,
+                    label: `仅第 ${s} 弦横向`,
+                  })),
+                ] satisfies StudioSelectOption<string>[]
+              }
+            />
 
             {positionMode !== 'full' && (
               <button

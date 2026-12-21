@@ -290,13 +290,24 @@ function createReverbImpulse(ctx: AudioContext, durationSec: number, decay: numb
 
 interface ToneChain {
   input: GainNode;
+  wetSend?: GainNode;
+  resetTail?: () => void;
+}
+
+interface ActiveVoice {
+  source: AudioScheduledSourceNode;
+  gain?: GainNode;
+  startTime: number;
 }
 
 class GuitarAudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private masterCompressor: DynamicsCompressorNode | null = null;
+  private reverbImpulse: AudioBuffer | null = null;
   private reverbConvolver: ConvolverNode | null = null;
+  private reverbReturnGain: GainNode | null = null;
+  private sharedNoiseBuffer: AudioBuffer | null = null;
   private toneChains: Partial<Record<GuitarToneId, ToneChain>> = {};
   private bassGain: GainNode | null = null;
   private drumGain: GainNode | null = null;
@@ -315,7 +326,7 @@ class GuitarAudioEngine {
 
   private currentTone: GuitarToneId = 'clean';
   private masterVolume = 0.82;
-  private activeSources: Set<AudioScheduledSourceNode> = new Set();
+  private activeVoices: Set<ActiveVoice> = new Set();
   private statusListeners: Set<() => void> = new Set();
 
   /**
@@ -336,8 +347,9 @@ class GuitarAudioEngine {
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = this.masterVolume;
 
-      this.reverbConvolver = this.ctx.createConvolver();
-      this.reverbConvolver.buffer = createReverbImpulse(this.ctx, 1.55, 2.8);
+      this.reverbImpulse = createReverbImpulse(this.ctx, 1.55, 2.8);
+      this.sharedNoiseBuffer = this.createShortNoiseBuffer(this.ctx, 1.0);
+      this.mountFreshReverb();
 
       this.masterCompressor.connect(this.masterGain);
       this.masterGain.connect(this.ctx.destination);
@@ -350,6 +362,53 @@ class GuitarAudioEngine {
       void this.ctx.resume();
     }
     return this.ctx;
+  }
+
+  /**
+   * 挂载一个全新的混响节点（复用已生成的脉冲响应），用于初始化或在 stopAll 时瞬时清空残响
+   */
+  private mountFreshReverb(): void {
+    if (!this.ctx || !this.masterCompressor || !this.reverbImpulse) return;
+    const ctx = this.ctx;
+
+    if (this.reverbReturnGain && this.reverbConvolver) {
+      const oldGain = this.reverbReturnGain;
+      const oldConv = this.reverbConvolver;
+      const now = ctx.currentTime;
+      oldGain.gain.cancelScheduledValues(now);
+      oldGain.gain.setValueAtTime(oldGain.gain.value, now);
+      oldGain.gain.linearRampToValueAtTime(0, now + 0.015);
+      window.setTimeout(() => {
+        try {
+          oldConv.disconnect();
+          oldGain.disconnect();
+        } catch {
+          // 已断开安全忽略
+        }
+      }, 40);
+    }
+
+    const conv = ctx.createConvolver();
+    conv.buffer = this.reverbImpulse;
+    const retGain = ctx.createGain();
+    retGain.gain.value = 1;
+    conv.connect(retGain);
+    retGain.connect(this.masterCompressor);
+
+    this.reverbConvolver = conv;
+    this.reverbReturnGain = retGain;
+
+    // 将各音色链的混响发送端重新路由到新混响节点
+    for (const chain of Object.values(this.toneChains)) {
+      if (chain?.wetSend) {
+        try {
+          chain.wetSend.disconnect();
+        } catch {
+          // 忽略
+        }
+        chain.wetSend.connect(conv);
+      }
+    }
   }
 
   /**
@@ -396,9 +455,8 @@ class GuitarAudioEngine {
       dry.connect(dest);
       highCut.connect(wet);
       wet.connect(this.reverbConvolver);
-      this.reverbConvolver.connect(dest);
 
-      this.toneChains.clean = { input };
+      this.toneChains.clean = { input, wetSend: wet };
     }
 
     // 1b. 琴颈玻璃微过载 (John Mayer / Eric Clapton Strat 琴颈拾音器)
@@ -442,7 +500,7 @@ class GuitarAudioEngine {
       cabLp.connect(wet);
       wet.connect(this.reverbConvolver);
 
-      this.toneChains['glassy-neck'] = { input };
+      this.toneChains['glassy-neck'] = { input, wetSend: wet };
     }
 
     // 2. 德州过载 (Strat + TS808 / SRV)
@@ -491,7 +549,7 @@ class GuitarAudioEngine {
       cabLp.connect(wet);
       wet.connect(this.reverbConvolver);
 
-      this.toneChains['texas-crunch'] = { input };
+      this.toneChains['texas-crunch'] = { input, wetSend: wet };
     }
 
     // 2b. 复古法兹过载 (Jimi Hendrix Strat + Fuzz Face 温暖硅管饱和)
@@ -527,7 +585,7 @@ class GuitarAudioEngine {
       fuzzTone.connect(wet);
       wet.connect(this.reverbConvolver);
 
-      this.toneChains['fuzz-vintage'] = { input };
+      this.toneChains['fuzz-vintage'] = { input, wetSend: wet };
     }
 
     // 3. 英伦电子管摇滚 (Les Paul + Marshall / Slash)
@@ -575,7 +633,7 @@ class GuitarAudioEngine {
       lowWarmth.connect(wet);
       wet.connect(this.reverbConvolver);
 
-      this.toneChains['rock-lead'] = { input };
+      this.toneChains['rock-lead'] = { input, wetSend: wet };
     }
 
     // 4. 蓝调摇滚歌唱延音 (Gary Moore Les Paul + 延迟与宽广混响)
@@ -604,15 +662,9 @@ class GuitarAudioEngine {
       cabLp.type = 'lowpass';
       cabLp.frequency.value = 3400;
 
-      const delay = ctx.createDelay(1.0);
-      delay.delayTime.value = 0.34;
-      const delayFeedback = ctx.createGain();
-      delayFeedback.gain.value = 0.24;
       const delayFilter = ctx.createBiquadFilter();
       delayFilter.type = 'lowpass';
       delayFilter.frequency.value = 2200;
-      const delayWet = ctx.createGain();
-      delayWet.gain.value = 0.22;
 
       const out = ctx.createGain();
       out.gain.value = 0.56;
@@ -627,19 +679,56 @@ class GuitarAudioEngine {
       cabLp.connect(out);
       out.connect(dest);
 
-      // 延迟反馈支路
-      cabLp.connect(delay);
-      delay.connect(delayFilter);
-      delayFilter.connect(delayFeedback);
-      delayFeedback.connect(delay);
-      delayFilter.connect(delayWet);
-      delayWet.connect(dest);
+      // 延迟反馈支路（支持 stopAll 时瞬时清空残响）
+      let delayNode: DelayNode | null = null;
+      let delayFeedback: GainNode | null = null;
+      let delayWet: GainNode | null = null;
+      const mountDelay = () => {
+        if (delayNode && delayFeedback && delayWet) {
+          const oldDelay = delayNode;
+          const oldFb = delayFeedback;
+          const oldWet = delayWet;
+          const now = ctx.currentTime;
+          oldFb.gain.setValueAtTime(0, now);
+          oldWet.gain.cancelScheduledValues(now);
+          oldWet.gain.setValueAtTime(oldWet.gain.value, now);
+          oldWet.gain.linearRampToValueAtTime(0, now + 0.015);
+          try {
+            cabLp.disconnect(oldDelay);
+          } catch {
+            // 忽略
+          }
+          window.setTimeout(() => {
+            try {
+              oldDelay.disconnect();
+              oldFb.disconnect();
+              oldWet.disconnect();
+            } catch {
+              // 忽略
+            }
+          }, 40);
+        }
+        delayNode = ctx.createDelay(1.0);
+        delayNode.delayTime.value = 0.34;
+        delayFeedback = ctx.createGain();
+        delayFeedback.gain.value = 0.24;
+        delayWet = ctx.createGain();
+        delayWet.gain.value = 0.22;
+
+        cabLp.connect(delayNode);
+        delayNode.connect(delayFilter);
+        delayFilter.connect(delayFeedback);
+        delayFeedback.connect(delayNode);
+        delayFilter.connect(delayWet);
+        delayWet.connect(dest);
+      };
+      mountDelay();
 
       // 混响支路
       cabLp.connect(reverbWet);
       reverbWet.connect(this.reverbConvolver);
 
-      this.toneChains['blues-sustain'] = { input };
+      this.toneChains['blues-sustain'] = { input, wetSend: reverbWet, resetTail: mountDelay };
     }
 
     // 4b. 空间主音 (David Gilmour Hiwatt + 模拟延迟 + 深邃厅堂混响)
@@ -662,15 +751,9 @@ class GuitarAudioEngine {
       cabLp.type = 'lowpass';
       cabLp.frequency.value = 3850;
 
-      const delay = ctx.createDelay(1.2);
-      delay.delayTime.value = 0.46;
-      const delayFb = ctx.createGain();
-      delayFb.gain.value = 0.36;
       const delayFilter = ctx.createBiquadFilter();
       delayFilter.type = 'lowpass';
       delayFilter.frequency.value = 2400;
-      const delayWet = ctx.createGain();
-      delayWet.gain.value = 0.34;
 
       const out = ctx.createGain();
       out.gain.value = 0.56;
@@ -684,17 +767,54 @@ class GuitarAudioEngine {
       cabLp.connect(out);
       out.connect(dest);
 
-      cabLp.connect(delay);
-      delay.connect(delayFilter);
-      delayFilter.connect(delayFb);
-      delayFb.connect(delay);
-      delayFilter.connect(delayWet);
-      delayWet.connect(dest);
+      let delayNode: DelayNode | null = null;
+      let delayFb: GainNode | null = null;
+      let delayWet: GainNode | null = null;
+      const mountDelay = () => {
+        if (delayNode && delayFb && delayWet) {
+          const oldDelay = delayNode;
+          const oldFb = delayFb;
+          const oldWet = delayWet;
+          const now = ctx.currentTime;
+          oldFb.gain.setValueAtTime(0, now);
+          oldWet.gain.cancelScheduledValues(now);
+          oldWet.gain.setValueAtTime(oldWet.gain.value, now);
+          oldWet.gain.linearRampToValueAtTime(0, now + 0.015);
+          try {
+            cabLp.disconnect(oldDelay);
+          } catch {
+            // 忽略
+          }
+          window.setTimeout(() => {
+            try {
+              oldDelay.disconnect();
+              oldFb.disconnect();
+              oldWet.disconnect();
+            } catch {
+              // 忽略
+            }
+          }, 40);
+        }
+        delayNode = ctx.createDelay(1.2);
+        delayNode.delayTime.value = 0.46;
+        delayFb = ctx.createGain();
+        delayFb.gain.value = 0.36;
+        delayWet = ctx.createGain();
+        delayWet.gain.value = 0.34;
+
+        cabLp.connect(delayNode);
+        delayNode.connect(delayFilter);
+        delayFilter.connect(delayFb);
+        delayFb.connect(delayNode);
+        delayFilter.connect(delayWet);
+        delayWet.connect(dest);
+      };
+      mountDelay();
 
       cabLp.connect(revWet);
       revWet.connect(this.reverbConvolver);
 
-      this.toneChains['gilmour-space'] = { input };
+      this.toneChains['gilmour-space'] = { input, wetSend: revWet, resetTail: mountDelay };
     }
 
     // 5. 钢弦原声木吉他
@@ -722,7 +842,7 @@ class GuitarAudioEngine {
       airEq.connect(wet);
       wet.connect(this.reverbConvolver);
 
-      this.toneChains['acoustic-steel'] = { input };
+      this.toneChains['acoustic-steel'] = { input, wetSend: wet };
     }
 
     // 6. 尼龙弦古典吉他
@@ -744,7 +864,7 @@ class GuitarAudioEngine {
       warmth.connect(wet);
       wet.connect(this.reverbConvolver);
 
-      this.toneChains['nylon-classical'] = { input };
+      this.toneChains['nylon-classical'] = { input, wetSend: wet };
     }
   }
 
@@ -779,24 +899,35 @@ class GuitarAudioEngine {
     const descriptors = PARSED_MANIFEST[pack];
 
     const promise = (async () => {
-      const results = await Promise.allSettled(
-        descriptors.map(async (desc) => {
-          const url = `/samples/${pack}/${desc.file}.mp3`;
-          const response = await fetch(url);
-          if (!response.ok) {
-            throw new Error(`HTTP ${response.status} loading ${url}`);
-          }
-          const arrayBuffer = await response.arrayBuffer();
-          const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
-          this.sampleBuffers[pack].set(desc.midi, audioBuffer);
-        }),
-      );
+      const staged = new Map<number, AudioBuffer>();
+      try {
+        const results = await Promise.allSettled(
+          descriptors.map(async (desc) => {
+            const url = `/samples/${pack}/${desc.file}.mp3`;
+            const response = await fetch(url);
+            if (!response.ok) {
+              throw new Error(`HTTP ${response.status} loading ${url}`);
+            }
+            const arrayBuffer = await response.arrayBuffer();
+            const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
+            staged.set(desc.midi, audioBuffer);
+          }),
+        );
 
-      const loadedCount = results.filter((r) => r.status === 'fulfilled').length;
-      if (loadedCount > 0) {
-        this.calibratePackOctave(pack);
-        this.loadedPacks.add(pack);
-        this.emitStatus();
+        const loadedCount = results.filter((r) => r.status === 'fulfilled').length;
+        if (loadedCount > 0) {
+          for (const [midi, buf] of staged) {
+            this.sampleBuffers[pack].set(midi, buf);
+          }
+          this.calibratePackOctave(pack);
+          this.loadedPacks.add(pack);
+          this.emitStatus();
+        } else {
+          // 全部加载失败时清除挂起 Promise，允许后续网络恢复后重试
+          delete this.loadingPromises[pack];
+        }
+      } catch {
+        delete this.loadingPromises[pack];
       }
     })();
 
@@ -811,13 +942,13 @@ class GuitarAudioEngine {
     if (this.calibratedPacks.has(pack)) return;
     this.calibratedPacks.add(pack);
 
-    // 选取中音区清晰样本作为校准参照（A3=57，贝斯选 E2=40 或 G2=43）
-    const refMidi = pack === 'bass' ? 43 : 57;
-    const buffer = this.sampleBuffers[pack].get(refMidi);
-    if (!buffer) return;
+    // 选取中音区清晰样本作为校准参照（A3=57，贝斯选 G2=43）；若首选缺失则自动回退最近样本
+    const preferredMidi = pack === 'bass' ? 43 : 57;
+    const sample = this.findNearestSample(pack, preferredMidi);
+    if (!sample) return;
 
-    const expectedHz = midiToFrequency(refMidi);
-    const measuredHz = detectFundamentalFrequency(buffer);
+    const expectedHz = midiToFrequency(sample.midi);
+    const measuredHz = detectFundamentalFrequency(sample.buffer);
     let semitoneCorrection = 0;
 
     if (measuredHz && measuredHz > 40) {
@@ -906,10 +1037,15 @@ class GuitarAudioEngine {
     const toneId = options.tone ?? this.currentTone;
     const preset = GUITAR_TONE_PRESETS.find((t) => t.id === toneId) ?? GUITAR_TONE_PRESETS[0];
     const pack = preset.samplePack;
-    const startTime = options.when ?? ctx.currentTime;
+    const rawStartTime = options.when ?? ctx.currentTime;
     const duration = options.duration ?? 1.4;
     const velocity = Math.max(0.08, Math.min(1, options.velocity ?? 0.85));
     const articulation = options.articulation ?? 'normal';
+    // 立即播放 Rake 时为主音预留 32ms 扫击前置窗，避免闷音瞬态与主音叠压
+    const startTime =
+      articulation === 'rake' && options.when === undefined
+        ? ctx.currentTime + 0.032
+        : Math.max(ctx.currentTime, rawStartTime);
 
     if (!this.loadedPacks.has(pack)) {
       void this.loadPack(pack);
@@ -938,7 +1074,6 @@ class GuitarAudioEngine {
     source.playbackRate.setValueAtTime(Math.pow(2, semitoneShift / 12), startTime);
 
     const noteGain = ctx.createGain();
-    let finalNode: AudioNode = noteGain;
 
     // 闷音（Palm Mute）收紧高频与衰减
     if (articulation === 'palm-mute') {
@@ -947,36 +1082,32 @@ class GuitarAudioEngine {
       muteFilter.frequency.value = 900;
       noteGain.connect(muteFilter);
       muteFilter.connect(chain.input);
-      finalNode = muteFilter;
     } else {
       noteGain.connect(chain.input);
     }
-    void finalNode;
 
     // 击弦/勾弦跳过拨片瞬态并平滑起音
     const sampleOffset = articulation === 'hammer' || articulation === 'pull' ? 0.022 : 0;
     const effectiveDuration = articulation === 'palm-mute' ? Math.min(duration, 0.24) : duration;
+    const attackTime = articulation === 'hammer' || articulation === 'pull' ? 0.018 : 0.004;
+    const peakGain = articulation === 'hammer' || articulation === 'pull' ? velocity * 0.88 : velocity;
 
-    if (articulation === 'hammer' || articulation === 'pull') {
-      noteGain.gain.setValueAtTime(0.001, startTime);
-      noteGain.gain.linearRampToValueAtTime(velocity * 0.88, startTime + 0.018);
-    } else {
-      noteGain.gain.setValueAtTime(0.001, startTime);
-      noteGain.gain.linearRampToValueAtTime(velocity, startTime + 0.004);
-    }
+    noteGain.gain.setValueAtTime(0.0008, startTime);
+    noteGain.gain.linearRampToValueAtTime(peakGain, startTime + attackTime);
 
-    const releaseStart = startTime + Math.max(0.08, effectiveDuration);
+    // 保持连续包络，避免释放瞬间振幅阶跃引起咔哒爆音
+    const releaseStart = Math.max(startTime + attackTime + 0.005, startTime + Math.max(0.08, effectiveDuration));
     const releaseTail = articulation === 'palm-mute' ? 0.06 : 0.28;
-    noteGain.gain.setValueAtTime(velocity * 0.85, releaseStart);
+    noteGain.gain.setValueAtTime(peakGain, releaseStart);
     noteGain.gain.exponentialRampToValueAtTime(0.0008, releaseStart + releaseTail);
 
-    // 音高自动化：滑音、推弦、预推弦释放
+    // 音高自动化：滑音、推弦、预推弦释放（使用 linearRamp 安全跨零，杜绝负值指数渐变异常）
     const bendCents = (options.bendSemitones ?? 2) * 100;
     if (articulation === 'slide-in') {
       const slideCents = (options.slideFromSemitones ?? -2) * 100;
+      const slideTime = Math.min(0.11, Math.max(0.05, effectiveDuration * 0.35));
       source.detune.setValueAtTime(slideCents, startTime);
-      source.detune.exponentialRampToValueAtTime(0.01, startTime + 0.11);
-      source.detune.setValueAtTime(0, startTime + 0.115);
+      source.detune.linearRampToValueAtTime(0, startTime + slideTime);
     } else if (articulation === 'bend') {
       const rampTime = Math.min(0.22, effectiveDuration * 0.42);
       source.detune.setValueAtTime(0, startTime);
@@ -1014,13 +1145,13 @@ class GuitarAudioEngine {
       lfoGain.connect(source.detune);
       lfo.start(startTime);
       lfo.stop(releaseStart + releaseTail + 0.05);
-      this.trackSource(lfo);
+      this.trackSource(lfo, undefined, startTime);
     }
 
     source.connect(noteGain);
     source.start(startTime, sampleOffset);
     source.stop(releaseStart + releaseTail + 0.06);
-    this.trackSource(source);
+    this.trackSource(source, noteGain, startTime);
   }
 
   /**
@@ -1058,7 +1189,7 @@ class GuitarAudioEngine {
   public playBassNote(midi: number, when?: number, duration = 0.55, velocity = 0.78): void {
     const ctx = this.ensureContext();
     if (!this.bassGain) return;
-    const startTime = when ?? ctx.currentTime;
+    const startTime = Math.max(ctx.currentTime, when ?? ctx.currentTime);
 
     if (!this.loadedPacks.has('bass')) {
       void this.loadPack('bass');
@@ -1071,14 +1202,14 @@ class GuitarAudioEngine {
       const g = ctx.createGain();
       osc.type = 'triangle';
       osc.frequency.setValueAtTime(midiToFrequency(midi), startTime);
-      g.gain.setValueAtTime(0.001, startTime);
+      g.gain.setValueAtTime(0.0008, startTime);
       g.gain.linearRampToValueAtTime(velocity * 0.45, startTime + 0.012);
-      g.gain.exponentialRampToValueAtTime(0.001, startTime + duration);
+      g.gain.exponentialRampToValueAtTime(0.0008, startTime + duration);
       osc.connect(g);
       g.connect(this.bassGain);
       osc.start(startTime);
       osc.stop(startTime + duration + 0.04);
-      this.trackSource(osc);
+      this.trackSource(osc, g, startTime);
       return;
     }
 
@@ -1088,16 +1219,17 @@ class GuitarAudioEngine {
     source.playbackRate.setValueAtTime(Math.pow(2, shift / 12), startTime);
 
     const env = ctx.createGain();
-    env.gain.setValueAtTime(0.001, startTime);
+    const releaseStart = Math.max(startTime + 0.015, startTime + Math.max(0.08, duration));
+    env.gain.setValueAtTime(0.0008, startTime);
     env.gain.linearRampToValueAtTime(velocity, startTime + 0.008);
-    env.gain.setValueAtTime(velocity * 0.85, startTime + Math.max(0.08, duration));
-    env.gain.exponentialRampToValueAtTime(0.001, startTime + duration + 0.14);
+    env.gain.setValueAtTime(velocity, releaseStart);
+    env.gain.exponentialRampToValueAtTime(0.0008, releaseStart + 0.14);
 
     source.connect(env);
     env.connect(this.bassGain);
     source.start(startTime);
-    source.stop(startTime + duration + 0.18);
-    this.trackSource(source);
+    source.stop(releaseStart + 0.18);
+    this.trackSource(source, env, startTime);
   }
 
   /**
@@ -1119,7 +1251,7 @@ class GuitarAudioEngine {
     gain.connect(this.drumGain);
     osc.start(t);
     osc.stop(t + 0.05);
-    this.trackSource(osc);
+    this.trackSource(osc, gain, t);
   }
 
   /**
@@ -1128,7 +1260,8 @@ class GuitarAudioEngine {
   public playDrumHit(type: 'kick' | 'snare' | 'hat' | 'ride', when?: number, velocity = 0.7): void {
     const ctx = this.ensureContext();
     if (!this.drumGain) return;
-    const t = when ?? ctx.currentTime;
+    const t = Math.max(ctx.currentTime, when ?? ctx.currentTime);
+    const noiseBuf = this.sharedNoiseBuffer ?? this.createShortNoiseBuffer(ctx, 1.0);
 
     if (type === 'kick') {
       const osc = ctx.createOscillator();
@@ -1142,13 +1275,12 @@ class GuitarAudioEngine {
       gain.connect(this.drumGain);
       osc.start(t);
       osc.stop(t + 0.24);
-      this.trackSource(osc);
+      this.trackSource(osc, gain, t);
       return;
     }
 
     if (type === 'snare') {
-      // 军鼓沙带噪声
-      const noiseBuf = this.createShortNoiseBuffer(ctx, 0.16);
+      // 军鼓沙带噪声（复用共享白噪声缓冲避免 GC）
       const noise = ctx.createBufferSource();
       noise.buffer = noiseBuf;
       const bp = ctx.createBiquadFilter();
@@ -1161,9 +1293,8 @@ class GuitarAudioEngine {
       noise.connect(bp);
       bp.connect(ng);
       ng.connect(this.drumGain);
-      noise.start(t);
-      noise.stop(t + 0.16);
-      this.trackSource(noise);
+      noise.start(t, Math.random() * 0.5, 0.16);
+      this.trackSource(noise, ng, t);
 
       // 军鼓腔体共振
       const body = ctx.createOscillator();
@@ -1177,14 +1308,13 @@ class GuitarAudioEngine {
       bg.connect(this.drumGain);
       body.start(t);
       body.stop(t + 0.11);
-      this.trackSource(body);
+      this.trackSource(body, bg, t);
       return;
     }
 
     // Hi-Hat / Ride
     const isRide = type === 'ride';
     const dur = isRide ? 0.24 : 0.065;
-    const noiseBuf = this.createShortNoiseBuffer(ctx, dur);
     const noise = ctx.createBufferSource();
     noise.buffer = noiseBuf;
     const hp = ctx.createBiquadFilter();
@@ -1196,9 +1326,8 @@ class GuitarAudioEngine {
     noise.connect(hp);
     hp.connect(g);
     g.connect(this.drumGain);
-    noise.start(t);
-    noise.stop(t + dur + 0.01);
-    this.trackSource(noise);
+    noise.start(t, Math.random() * 0.5, dur + 0.01);
+    this.trackSource(noise, g, t);
   }
 
   /**
@@ -1208,10 +1337,10 @@ class GuitarAudioEngine {
     if (!this.ctx) return;
     const ctx = this.ctx;
     const start = Math.max(ctx.currentTime, when);
+    const noiseBuf = this.sharedNoiseBuffer ?? this.createShortNoiseBuffer(ctx, 1.0);
     [0, 0.012, 0.023].forEach((offset, idx) => {
-      const buf = this.createShortNoiseBuffer(ctx, 0.014);
       const src = ctx.createBufferSource();
-      src.buffer = buf;
+      src.buffer = noiseBuf;
       const bp = ctx.createBiquadFilter();
       bp.type = 'bandpass';
       bp.frequency.value = 950 + idx * 420;
@@ -1222,9 +1351,8 @@ class GuitarAudioEngine {
       src.connect(bp);
       bp.connect(g);
       g.connect(dest);
-      src.start(start + offset);
-      src.stop(start + offset + 0.016);
-      this.trackSource(src);
+      src.start(start + offset, (idx * 0.17) % 0.7, 0.016);
+      this.trackSource(src, g, start + offset);
     });
   }
 
@@ -1255,7 +1383,7 @@ class GuitarAudioEngine {
     gain.connect(dest);
     osc.start(startTime);
     osc.stop(startTime + Math.max(0.25, duration) + 0.05);
-    this.trackSource(osc);
+    this.trackSource(osc, gain, startTime);
   }
 
   private createShortNoiseBuffer(ctx: AudioContext, durationSec: number): AudioBuffer {
@@ -1268,25 +1396,41 @@ class GuitarAudioEngine {
     return buffer;
   }
 
-  private trackSource(node: AudioScheduledSourceNode): void {
-    this.activeSources.add(node);
+  private trackSource(node: AudioScheduledSourceNode, gain?: GainNode, startTime = 0): void {
+    const voice: ActiveVoice = { source: node, gain, startTime };
+    this.activeVoices.add(voice);
     node.onended = () => {
-      this.activeSources.delete(node);
+      this.activeVoices.delete(voice);
     };
   }
 
   /**
-   * 立即静默所有当前正在播放或排队的音符
+   * 平滑淡出并静默所有当前正在播放或排队的音符，并清空延迟反馈与混响残响
    */
   public stopAll(): void {
-    this.activeSources.forEach((node) => {
+    const now = this.ctx?.currentTime ?? 0;
+    this.activeVoices.forEach((voice) => {
       try {
-        node.stop();
+        if (voice.gain && this.ctx && voice.startTime <= now + 0.005) {
+          voice.gain.gain.cancelScheduledValues(now);
+          voice.gain.gain.setValueAtTime(Math.max(0.0001, voice.gain.gain.value), now);
+          voice.gain.gain.linearRampToValueAtTime(0.0001, now + 0.012);
+          voice.source.stop(now + 0.016);
+        } else {
+          voice.source.stop();
+        }
       } catch {
         // 已停止的节点安全忽略
       }
     });
-    this.activeSources.clear();
+    this.activeVoices.clear();
+
+    if (this.ctx) {
+      this.mountFreshReverb();
+      for (const chain of Object.values(this.toneChains)) {
+        chain?.resetTail?.();
+      }
+    }
   }
 
   public getCurrentTime(): number {

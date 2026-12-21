@@ -25,6 +25,7 @@ import {
   type FretboardMarker,
   type FretConnector,
 } from '../../components/Fretboard';
+import { StudioSelect } from '../../components/StudioSelect';
 import { guitarAudio } from '../../core/audio-engine';
 import { buildDiatonicChords, generateVerifiedVoicings } from '../../core/chords';
 import { getRootById, mod12, ROOT_OPTIONS } from '../../core/music-theory';
@@ -99,6 +100,13 @@ export const PositionsPracticeView: React.FC<PositionsPracticeViewProps> = ({ tu
 
   const timerRef = useRef<number | null>(null);
   const isRunningRef = useRef<boolean>(false);
+  const diagStepRef = useRef<number>(0);
+  const diagConfigRef = useRef({ diagBpm, diagLoop });
+  const playZoneBarRef = useRef<(step: number) => void>(() => {});
+
+  useEffect(() => {
+    diagConfigRef.current = { diagBpm, diagLoop };
+  }, [diagBpm, diagLoop]);
 
   const root = useMemo(() => getRootById(rootId), [rootId]);
 
@@ -196,6 +204,7 @@ export const PositionsPracticeView: React.FC<PositionsPracticeViewProps> = ({ tu
       .sort((a, b) => b.stringNumber - a.stringNumber)
       .map((n) => n.midi);
     if (midis.length === 0) return;
+    guitarAudio.stopAll();
     guitarAudio.ensureContext();
     const now = guitarAudio.getCurrentTime() + 0.03;
     // 先逐音拨响和弦骨架琶音，再饱满扫弦
@@ -248,45 +257,67 @@ export const PositionsPracticeView: React.FC<PositionsPracticeViewProps> = ({ tu
     return { markers, connectors };
   }, [diagonalRoute]);
 
+  const fullDiagonalSeq = useMemo(
+    () =>
+      diagonalRoute.length > 0
+        ? [...diagonalRoute, ...[...diagonalRoute].reverse().slice(1)]
+        : [],
+    [diagonalRoute],
+  );
+
+  const playNextDiagonalStep = useCallback(() => {
+    if (!isRunningRef.current || fullDiagonalSeq.length === 0) return;
+    const { diagBpm: curBpm, diagLoop: curLoop } = diagConfigRef.current;
+    if (diagStepRef.current >= fullDiagonalSeq.length) {
+      if (curLoop) {
+        diagStepRef.current = 0;
+      } else {
+        stopAllLoops();
+        return;
+      }
+    }
+    const idx = diagStepRef.current;
+    const node = fullDiagonalSeq[idx];
+    const stepSec = 60 / curBpm / 2;
+    guitarAudio.playGuitarNote({
+      midi: node.midi,
+      duration: Math.max(0.24, stepSec * 1.15),
+      velocity: node.isSlideBridge ? 0.94 : 0.82,
+      articulation: node.isSlideBridge ? 'slide-in' : 'normal',
+      slideFromSemitones: node.isSlideBridge ? -2 : undefined,
+    });
+    if (idx % 2 === 0) {
+      guitarAudio.playMetronomeClick(idx % 8 === 0);
+    }
+    setActiveCellKey(`${node.stringNumber}-${node.fret}`);
+    diagStepRef.current += 1;
+  }, [fullDiagonalSeq, stopAllLoops]);
+
+  // 播放斜向串联期间实时调整 BPM 即刻生效
+  useEffect(() => {
+    if (!isPlayingDiag) return;
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+    }
+    const stepMs = (60 / diagBpm / 2) * 1000;
+    timerRef.current = window.setInterval(playNextDiagonalStep, stepMs);
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [isPlayingDiag, diagBpm, playNextDiagonalStep]);
+
   const startDiagonalPlayback = () => {
-    if (diagonalRoute.length === 0) return;
+    if (fullDiagonalSeq.length === 0) return;
     stopAllLoops();
     guitarAudio.ensureContext();
     isRunningRef.current = true;
+    diagStepRef.current = 0;
+    diagConfigRef.current = { diagBpm, diagLoop };
     setIsPlayingDiag(true);
-
-    // 往返路径：上行 15 音 + 下行折返
-    const fullSeq = [...diagonalRoute, ...[...diagonalRoute].reverse().slice(1)];
-    let idx = 0;
-    const stepMs = (60 / diagBpm / 2) * 1000;
-
-    const tick = () => {
-      if (!isRunningRef.current) return;
-      if (idx >= fullSeq.length) {
-        if (diagLoop) {
-          idx = 0;
-        } else {
-          stopAllLoops();
-          return;
-        }
-      }
-      const node = fullSeq[idx];
-      guitarAudio.playGuitarNote({
-        midi: node.midi,
-        duration: Math.max(0.24, (stepMs / 1000) * 1.15),
-        velocity: node.isSlideBridge ? 0.94 : 0.82,
-        articulation: node.isSlideBridge ? 'slide-in' : 'normal',
-        slideFromSemitones: node.isSlideBridge ? -2 : undefined,
-      });
-      if (idx % 2 === 0) {
-        guitarAudio.playMetronomeClick(idx % 8 === 0);
-      }
-      setActiveCellKey(`${node.stringNumber}-${node.fret}`);
-      idx += 1;
-    };
-
-    tick();
-    timerRef.current = window.setInterval(tick, stepMs);
+    playNextDiagonalStep();
   };
 
   // === 3. 固定把位追和弦数据与播放 ===
@@ -365,11 +396,15 @@ export const PositionsPracticeView: React.FC<PositionsPracticeViewProps> = ({ tu
       }
 
       timerRef.current = window.setTimeout(() => {
-        playZoneBar(idx + 1);
+        playZoneBarRef.current(idx + 1);
       }, 4 * secPerBeat * 1000);
     },
     [activeZoneProg.degrees, zoneDiatonicChords, tuning, zoneBpm],
   );
+
+  useEffect(() => {
+    playZoneBarRef.current = playZoneBar;
+  }, [playZoneBar]);
 
   const startLockedZoneBacking = () => {
     stopAllLoops();
@@ -808,22 +843,21 @@ export const PositionsPracticeView: React.FC<PositionsPracticeViewProps> = ({ tu
               ))}
             </div>
 
-            <select
-              aria-label="选择固定把位伴奏进行"
+            <StudioSelect
+              ariaLabel="选择固定把位伴奏进行"
               value={zoneProgId}
-              onChange={(e) => {
+              onChange={(val) => {
                 stopAllLoops();
-                setZoneProgId(e.target.value);
+                setZoneProgId(val);
                 setZoneStepIdx(0);
               }}
-              className="rounded-xl border border-white/10 bg-[#0F1117] px-3 py-1.5 text-xs text-[#ECEFF5] outline-none"
-            >
-              {ZONE_PROGRESSIONS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+              align="right"
+              menuMinWidth={280}
+              options={ZONE_PROGRESSIONS.map((p) => ({
+                value: p.id,
+                label: p.name,
+              }))}
+            />
           </div>
 
           {/* 当前进行 4 小节指示条（支持手动点击预览每小节） */}

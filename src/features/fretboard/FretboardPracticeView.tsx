@@ -6,7 +6,7 @@
  * 实时统计正确率、连击、反应耗时与 6 根弦独立掌握度热力条，彻底打通耳朵与全指板坐标。
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Award, Ear, Compass, RotateCcw, Sparkles, Target, Volume2 } from 'lucide-react';
 import {
   Fretboard,
@@ -14,6 +14,7 @@ import {
   type FretConnector,
   type LastPluckedInfo,
 } from '../../components/Fretboard';
+import { StudioSelect } from '../../components/StudioSelect';
 import { guitarAudio } from '../../core/audio-engine';
 import {
   FLAT_DISPLAY_NAMES,
@@ -110,6 +111,25 @@ export const FretboardPracticeView: React.FC<FretboardPracticeViewProps> = ({ tu
     null,
   );
 
+  const roundTimerRef = useRef<number | null>(null);
+  const wrongTimerRef = useRef<number | null>(null);
+  const roundLockedRef = useRef<boolean>(false);
+
+  const clearDrillTimers = useCallback(() => {
+    if (roundTimerRef.current !== null) {
+      window.clearTimeout(roundTimerRef.current);
+      roundTimerRef.current = null;
+    }
+    if (wrongTimerRef.current !== null) {
+      window.clearTimeout(wrongTimerRef.current);
+      wrongTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => clearDrillTimers();
+  }, [clearDrillTimers]);
+
   const noteDisplayNames = tuning.preferFlats ? FLAT_DISPLAY_NAMES : SHARP_DISPLAY_NAMES;
   const activeRange = FRET_RANGES[rangeId];
 
@@ -152,17 +172,34 @@ export const FretboardPracticeView: React.FC<FretboardPracticeViewProps> = ({ tu
     return keys;
   }, [tuning, targetPitchClass, activeRange, stringFilter]);
 
+  // 收集当前品位与弦限定范围内所有真实存在的音高类，杜绝 0-5 品单弦抽到 0/0 无解死题
+  const availableFindPitchClasses = useMemo(() => {
+    const pcs = new Set<number>();
+    const stringsToCheck = stringFilter === 0 ? [1, 2, 3, 4, 5, 6] : [stringFilter];
+    for (const s of stringsToCheck) {
+      for (let f = activeRange.min; f <= activeRange.max; f++) {
+        pcs.add(mod12(getFretMidi(tuning, s, f)));
+      }
+    }
+    return Array.from(pcs);
+  }, [tuning, activeRange, stringFilter]);
+
   const startNewFindNoteRound = useCallback(() => {
-    const nextPc = randomInt(0, 11);
+    clearDrillTimers();
+    roundLockedRef.current = false;
+    const pool = availableFindPitchClasses.length > 0 ? availableFindPitchClasses : [0, 2, 4, 5, 7, 9, 11];
+    const nextPc = pool[randomInt(0, pool.length - 1)];
     setTargetPitchClass(nextPc);
     setFoundKeys(new Set());
     setWrongFlashKey(null);
     setRoundFeedback('');
     setQuestionStartMs(Date.now());
-  }, []);
+  }, [availableFindPitchClasses, clearDrillTimers]);
 
   const startNewFretToNoteRound = useCallback(
     (autoPlay = true) => {
+      clearDrillTimers();
+      roundLockedRef.current = false;
       const s = (stringFilter === 0 ? randomInt(1, 6) : stringFilter) as 1 | 2 | 3 | 4 | 5 | 6;
       const f = randomInt(activeRange.min, activeRange.max);
       setQuizPos({ stringNumber: s, fret: f });
@@ -174,11 +211,13 @@ export const FretboardPracticeView: React.FC<FretboardPracticeViewProps> = ({ tu
         guitarAudio.playGuitarNote({ midi, duration: 1.4, velocity: 0.85 });
       }
     },
-    [activeRange, stringFilter, tuning],
+    [activeRange, stringFilter, tuning, clearDrillTimers],
   );
 
   const startNewIntervalRound = useCallback(
     (autoPlay = true) => {
+      clearDrillTimers();
+      roundLockedRef.current = false;
       // 锚点选在 3–6 弦 2–9 品，保证向高音弦方向有充足的真实把位空间
       const s = randomInt(3, 6) as 1 | 2 | 3 | 4 | 5 | 6;
       const f = randomInt(2, 9);
@@ -201,15 +240,24 @@ export const FretboardPracticeView: React.FC<FretboardPracticeViewProps> = ({ tu
         });
       }
     },
-    [tuning],
+    [tuning, clearDrillTimers],
   );
 
-  // 切换模式时准备新题目
+  // 切换模式时清理残留定时器并准备新题目
   useEffect(() => {
+    clearDrillTimers();
     if (mode === 'find-note') startNewFindNoteRound();
     if (mode === 'fret-to-note') startNewFretToNoteRound(false);
     if (mode === 'interval-ear') startNewIntervalRound(false);
-  }, [mode, rangeId, stringFilter, startNewFindNoteRound, startNewFretToNoteRound, startNewIntervalRound]);
+  }, [
+    mode,
+    rangeId,
+    stringFilter,
+    clearDrillTimers,
+    startNewFindNoteRound,
+    startNewFretToNoteRound,
+    startNewIntervalRound,
+  ]);
 
   // 构造不同模式下的指板 Markers 与几何连线
   const { markers, connectors } = useMemo<{
@@ -359,6 +407,7 @@ export const FretboardPracticeView: React.FC<FretboardPracticeViewProps> = ({ tu
       }
 
       if (mode === 'find-note') {
+        if (roundLockedRef.current) return;
         if (info.fret < activeRange.min || info.fret > activeRange.max) {
           setRoundFeedback(`请在当前设定范围 ${activeRange.min}–${activeRange.max} 品内寻找 ${noteDisplayNames[targetPitchClass]}`);
           return;
@@ -378,8 +427,9 @@ export const FretboardPracticeView: React.FC<FretboardPracticeViewProps> = ({ tu
           setQuestionStartMs(Date.now());
 
           if (nextFound.size >= requiredFindKeys.size) {
+            roundLockedRef.current = true;
             setRoundFeedback(`完美！已找全范围内全部 ${requiredFindKeys.size} 处 ${noteDisplayNames[targetPitchClass]}，即将进入下一题…`);
-            window.setTimeout(() => startNewFindNoteRound(), 1100);
+            roundTimerRef.current = window.setTimeout(() => startNewFindNoteRound(), 1100);
           } else {
             setRoundFeedback(`准确！还剩 ${requiredFindKeys.size - nextFound.size} 处 ${noteDisplayNames[targetPitchClass]}`);
           }
@@ -387,18 +437,21 @@ export const FretboardPracticeView: React.FC<FretboardPracticeViewProps> = ({ tu
           setWrongFlashKey(key);
           recordResult(info.stringNumber, false);
           setRoundFeedback(`该格点是 ${noteDisplayNames[pc]}（${info.noteName}），目标音为 ${noteDisplayNames[targetPitchClass]}`);
-          window.setTimeout(() => setWrongFlashKey(null), 700);
+          if (wrongTimerRef.current !== null) window.clearTimeout(wrongTimerRef.current);
+          wrongTimerRef.current = window.setTimeout(() => setWrongFlashKey(null), 700);
         }
         return;
       }
 
       if (mode === 'interval-ear') {
+        if (roundLockedRef.current || intervalSolvedPos !== null) return;
         const anchorMidi = getFretMidi(tuning, intervalAnchor.stringNumber, intervalAnchor.fret);
         const exactDiff = info.midi - anchorMidi;
         const pcMatch = mod12(exactDiff) === mod12(intervalTarget.semitones) && info.midi >= anchorMidi;
         const isExact = exactDiff === intervalTarget.semitones || (intervalTarget.semitones < 12 && pcMatch);
 
         if (isExact) {
+          roundLockedRef.current = true;
           setIntervalSolvedPos({
             stringNumber: info.stringNumber as 1 | 2 | 3 | 4 | 5 | 6,
             fret: info.fret,
@@ -411,14 +464,15 @@ export const FretboardPracticeView: React.FC<FretboardPracticeViewProps> = ({ tu
               crossesB ? '（注意跨过 3 弦→2 弦大三度调弦偏移，右移了 1 品）' : ''
             }`,
           );
-          window.setTimeout(() => startNewIntervalRound(true), 1350);
+          roundTimerRef.current = window.setTimeout(() => startNewIntervalRound(true), 1350);
         } else {
           setWrongFlashKey(key);
           recordResult(info.stringNumber, false);
           const actualSemi = mod12(info.midi - anchorMidi);
           const actualName = SEMITONE_INTERVAL_NAMES[actualSemi]?.name ?? `${actualSemi} 半音`;
           setRoundFeedback(`你点的是主音上方的 ${actualName}，请再听一次并找到 ${earOnlyMode ? '听到的目标音程' : intervalTarget.name}`);
-          window.setTimeout(() => setWrongFlashKey(null), 700);
+          if (wrongTimerRef.current !== null) window.clearTimeout(wrongTimerRef.current);
+          wrongTimerRef.current = window.setTimeout(() => setWrongFlashKey(null), 700);
         }
       }
     },
@@ -436,20 +490,23 @@ export const FretboardPracticeView: React.FC<FretboardPracticeViewProps> = ({ tu
       tuning,
       intervalAnchor,
       intervalTarget,
+      intervalSolvedPos,
       earOnlyMode,
       startNewIntervalRound,
     ],
   );
 
   const handleFretToNoteGuess = (guessedPc: number) => {
+    if (roundLockedRef.current || quizAnswerState === 'correct') return;
     const targetMidi = getFretMidi(tuning, quizPos.stringNumber, quizPos.fret);
     const targetPc = mod12(targetMidi);
     if (guessedPc === targetPc) {
+      roundLockedRef.current = true;
       setQuizAnswerState('correct');
       setLastWrongPc(null);
       recordResult(quizPos.stringNumber, true, Date.now() - questionStartMs);
       guitarAudio.playGuitarNote({ midi: targetMidi, duration: 1.2, velocity: 0.9 });
-      window.setTimeout(() => startNewFretToNoteRound(true), 780);
+      roundTimerRef.current = window.setTimeout(() => startNewFretToNoteRound(true), 780);
     } else {
       setQuizAnswerState('wrong');
       setLastWrongPc(guessedPc);
@@ -479,6 +536,7 @@ export const FretboardPracticeView: React.FC<FretboardPracticeViewProps> = ({ tu
     setCorrectCount(0);
     setAttemptCount(0);
     setStreak(0);
+    setBestStreak(0);
     setReactionSamples([]);
     setStringStats({
       1: { correct: 0, total: 0 },
@@ -608,19 +666,21 @@ export const FretboardPracticeView: React.FC<FretboardPracticeViewProps> = ({ tu
             ))}
 
             <span className="ml-2 text-[#8E96A8]">限定弦位：</span>
-            <select
-              aria-label="限定练习弦位"
-              value={stringFilter}
-              onChange={(e) => setStringFilter(Number(e.target.value))}
-              className="rounded-lg border border-white/10 bg-[#0F1117] px-2.5 py-1.5 text-xs text-[#E5E9F0] outline-none"
-            >
-              <option value={0}>全部 6 根弦</option>
-              {[6, 5, 4, 3, 2, 1].map((s) => (
-                <option key={s} value={s}>
-                  仅第 {s} 弦
-                </option>
-              ))}
-            </select>
+            <StudioSelect
+              ariaLabel="限定练习弦位"
+              value={String(stringFilter)}
+              onChange={(val) => setStringFilter(Number(val))}
+              tone={stringFilter !== 0 ? 'accent' : 'default'}
+              menuMinWidth={155}
+              className="!rounded-lg"
+              options={[
+                { value: '0', label: '全部 6 根弦' },
+                ...[6, 5, 4, 3, 2, 1].map((s) => ({
+                  value: String(s),
+                  label: `仅第 ${s} 弦`,
+                })),
+              ]}
+            />
           </div>
         )}
       </div>

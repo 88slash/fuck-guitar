@@ -133,6 +133,16 @@ export function usePracticeRoutine() {
 
   const metroTimerRef = useRef<number | null>(null);
   const metroBeatRef = useRef<number>(0);
+  const blocksRef = useRef<PracticeBlock[]>(blocks);
+  const activeIndexRef = useRef<number>(activeIndex);
+
+  useEffect(() => {
+    blocksRef.current = blocks;
+  }, [blocks]);
+
+  useEffect(() => {
+    activeIndexRef.current = activeIndex;
+  }, [activeIndex]);
 
   // 持久化日程与打卡记录
   useEffect(() => {
@@ -151,35 +161,36 @@ export function usePracticeRoutine() {
     }
   }, [dailySecondsLog]);
 
-  // 倒计时每秒步进 + 累计今日有效练习秒数
+  // 倒计时每秒步进 + 累计今日有效练习秒数（纯函数更新，避免 StrictMode 渲染期副作用重复发声）
   useEffect(() => {
     if (!isRunning) return;
     const id = window.setInterval(() => {
       const today = getTodayIso();
       setDailySecondsLog((prev) => ({ ...prev, [today]: (prev[today] ?? 0) + 1 }));
-
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          // 当前练习项完成：播放清脆和弦提示音并自动切换下一项
-          guitarAudio.strumChord([52, 59, 64, 68], { duration: 1.5, velocity: 0.55, tone: 'clean' });
-          const finishedBlock = blocks[activeIndex];
-          if (finishedBlock) {
-            setCompletedIds((s) => new Set(s).add(finishedBlock.id));
-          }
-          if (activeIndex + 1 < blocks.length) {
-            const nextIdx = activeIndex + 1;
-            setActiveIndex(nextIdx);
-            return blocks[nextIdx].durationMinutes * 60;
-          }
-          setIsRunning(false);
-          return 0;
-        }
-        return prev - 1;
-      });
+      setSecondsLeft((prev) => Math.max(0, prev - 1));
     }, 1000);
 
     return () => window.clearInterval(id);
-  }, [isRunning, activeIndex, blocks]);
+  }, [isRunning]);
+
+  // 单项倒计时归零后的完成提示音与自动切换下一项
+  useEffect(() => {
+    if (!isRunning || secondsLeft > 0) return;
+    guitarAudio.strumChord([52, 59, 64, 68], { duration: 1.5, velocity: 0.55, tone: 'clean' });
+    const curBlocks = blocksRef.current;
+    const curIdx = activeIndexRef.current;
+    const finishedBlock = curBlocks[curIdx];
+    if (finishedBlock) {
+      setCompletedIds((s) => new Set(s).add(finishedBlock.id));
+    }
+    if (curIdx + 1 < curBlocks.length) {
+      const nextIdx = curIdx + 1;
+      setActiveIndex(nextIdx);
+      setSecondsLeft(curBlocks[nextIdx].durationMinutes * 60);
+    } else {
+      setIsRunning(false);
+    }
+  }, [isRunning, secondsLeft]);
 
   // 节拍器引擎
   const stopMetronome = useCallback(() => {
@@ -193,7 +204,10 @@ export function usePracticeRoutine() {
 
   const startMetronome = useCallback(
     (overrideBpm?: number) => {
-      stopMetronome();
+      if (metroTimerRef.current !== null) {
+        window.clearInterval(metroTimerRef.current);
+        metroTimerRef.current = null;
+      }
       const targetBpm = overrideBpm ?? metroBpm;
       if (overrideBpm !== undefined) setMetroBpm(overrideBpm);
       guitarAudio.ensureContext();
@@ -210,16 +224,29 @@ export function usePracticeRoutine() {
       tick();
       metroTimerRef.current = window.setInterval(tick, intervalMs);
     },
-    [metroBpm, metroBeatsPerBar, stopMetronome],
+    [metroBpm, metroBeatsPerBar],
   );
 
-  // BPM 或拍号变化时热重启节拍器
+  // BPM 或拍号变化时平滑调整节拍器周期（拖动滑块时不再同步额外爆响）
   useEffect(() => {
-    if (metroRunning) {
-      startMetronome();
+    if (!metroRunning) return;
+    if (metroTimerRef.current !== null) {
+      window.clearInterval(metroTimerRef.current);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [metroBpm, metroBeatsPerBar]);
+    const intervalMs = (60 / metroBpm) * 1000;
+    metroTimerRef.current = window.setInterval(() => {
+      const beatInBar = metroBeatRef.current % metroBeatsPerBar;
+      guitarAudio.playMetronomeClick(beatInBar === 0);
+      setMetroBeat(beatInBar + 1);
+      metroBeatRef.current += 1;
+    }, intervalMs);
+    return () => {
+      if (metroTimerRef.current !== null) {
+        window.clearInterval(metroTimerRef.current);
+        metroTimerRef.current = null;
+      }
+    };
+  }, [metroRunning, metroBpm, metroBeatsPerBar]);
 
   useEffect(() => {
     return () => {
@@ -272,29 +299,41 @@ export function usePracticeRoutine() {
 
   const removeBlock = useCallback(
     (id: string) => {
-      setBlocks((prev) => {
-        const filtered = prev.filter((b) => b.id !== id);
-        if (filtered.length === 0) return prev;
-        if (activeIndex >= filtered.length) {
-          setActiveIndex(filtered.length - 1);
-          setSecondsLeft(filtered[filtered.length - 1].durationMinutes * 60);
-        }
-        return filtered;
-      });
+      const curBlocks = blocksRef.current;
+      const removeIdx = curBlocks.findIndex((b) => b.id === id);
+      if (removeIdx === -1 || curBlocks.length <= 1) return;
+      const filtered = curBlocks.filter((b) => b.id !== id);
+      setBlocks(filtered);
+      if (removeIdx < activeIndex) {
+        setActiveIndex(activeIndex - 1);
+      } else if (removeIdx === activeIndex) {
+        const nextIdx = Math.min(activeIndex, filtered.length - 1);
+        setIsRunning(false);
+        setActiveIndex(nextIdx);
+        setSecondsLeft(filtered[nextIdx].durationMinutes * 60);
+      }
     },
     [activeIndex],
   );
 
-  const moveBlock = useCallback((index: number, delta: -1 | 1) => {
-    setBlocks((prev) => {
+  const moveBlock = useCallback(
+    (index: number, delta: -1 | 1) => {
+      const curBlocks = blocksRef.current;
       const target = index + delta;
-      if (target < 0 || target >= prev.length) return prev;
-      const copy = [...prev];
+      if (target < 0 || target >= curBlocks.length) return;
+      const copy = [...curBlocks];
       const [item] = copy.splice(index, 1);
       copy.splice(target, 0, item);
-      return copy;
-    });
-  }, []);
+      setBlocks(copy);
+      // 保持当前激活项索引随原项目移动，不张冠李戴
+      if (activeIndex === index) {
+        setActiveIndex(target);
+      } else if (activeIndex === target) {
+        setActiveIndex(index);
+      }
+    },
+    [activeIndex],
+  );
 
   const todaySeconds = dailySecondsLog[getTodayIso()] ?? 0;
   const totalPlannedMinutes = blocks.reduce((sum, b) => sum + b.durationMinutes, 0);

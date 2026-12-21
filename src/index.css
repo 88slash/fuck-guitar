@@ -77,3 +77,18 @@
   transform-box: fill-box;
   transform-origin: center;
 }
+
+@keyframes studioDropdownIn {
+  0% {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-studio-dropdown {
+  animation: studioDropdownIn 0.14s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}

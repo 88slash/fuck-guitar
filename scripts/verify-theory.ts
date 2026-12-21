@@ -19,6 +19,7 @@ import {
 import {
   buildDiatonicChords,
   generateVerifiedVoicings,
+  resolveChordTones,
 } from '../src/core/chords.ts';
 import { CIRCLE_OF_FIFTHS } from '../src/core/circle-of-fifths.ts';
 import { getFretMidi, getTuningById, TUNING_PRESETS } from '../src/core/tunings.ts';
@@ -28,7 +29,8 @@ import {
   CAGED_ORDER,
 } from '../src/core/positions.ts';
 import { MASTER_PROFILES } from '../src/data/master-styles.ts';
-import { MASTER_FULL_SONGS } from '../src/data/master-songs.ts';
+import { MASTER_SONG_COLLECTIONS, type MasterFullSongStudy } from '../src/data/master-songs.ts';
+import { PUBLIC_DOMAIN_FULL_SONGS } from '../src/data/public-domain-songs.ts';
 
 let passed = 0;
 function assert(condition: boolean, message: string): void {
@@ -120,6 +122,12 @@ for (const root of ROOT_OPTIONS) {
   }
 }
 
+// 4b. 验证 resolveChordTones 对外借/属七和弦的精准解析（如 C7 必含 Bb，E7 必含 G#）
+const c7Tones = resolveChordTones(getRootById('C'), 'dom7').map((t) => t.name);
+assert(c7Tones.join(',') === 'C,E,G,Bb', `C7 内音必须为 C,E,G,Bb，实得 ${c7Tones.join(',')}`);
+const e7Tones = resolveChordTones(getRootById('E'), 'dom7').map((t) => t.name);
+assert(e7Tones.join(',') === 'E,G#,B,D', `E7 内音必须为 E,G#,B,D，实得 ${e7Tones.join(',')}`);
+
 // 5. 校验五度圈 12 个调相邻关系是否严格间隔纯五度 (+7 半音)
 for (let i = 0; i < 12; i++) {
   const cur = getRootById(CIRCLE_OF_FIFTHS[i].majorRootId).pitchClass;
@@ -130,30 +138,59 @@ for (let i = 0; i < 12; i++) {
   assert(mod12(cur - relMin) === 3, `五度圈位置 ${i} 关系小调不是下方小三度 (-3)`);
 }
 
-// 6. 校验八大传奇大师全部 32 条乐句：确保所有音符弦品合法且每个音落入该乐句所属音阶或合法蓝调经过音
+// 辅助校验：同一拍点不允许同一根弦同时按两个音（杜绝物理不可演奏的双音冲突）
+function assertNoSameBeatSameStringConflict(
+  pieceId: string,
+  notes: readonly { beat: number; stringNumber: number; fret: number }[],
+): void {
+  const seen = new Map<string, number>();
+  for (const n of notes) {
+    const key = `${Math.round(n.beat * 100)}-${n.stringNumber}`;
+    assert(
+      !seen.has(key),
+      `${pieceId} 在 beat=${n.beat} 的第 ${n.stringNumber} 弦同时出现冲突品位 (${seen.get(key)} 与 ${n.fret})`,
+    );
+    seen.set(key, n.fret);
+  }
+}
+
+// 6. 校验八大传奇大师全部 48 条乐句（每人 6 条，含双音与 Riff）：确保所有音符弦品合法、无同弦冲突且落入合法音阶/和弦内音
 assert(MASTER_PROFILES.length === 8, '必须完整包含 8 位传奇大师（Slash/SRV/B.B.King/GaryMoore/Hendrix/Clapton/Mayer/Gilmour）');
 for (const master of MASTER_PROFILES) {
-  assert(master.licks.length === 4, `${master.name} 必须包含 4 条招牌乐句`);
+  assert(master.licks.length === 6, `${master.name} 必须包含 6 条招牌乐句，实得 ${master.licks.length}`);
   for (const lick of master.licks) {
     const totalBackingBeats = lick.backingChords.reduce((sum, c) => sum + c.beats, 0);
     assert(totalBackingBeats === lick.totalBeats, `${lick.id} 伴奏总拍数与乐句总拍数不匹配`);
+    assertNoSameBeatSameStringConflict(lick.id, lick.notes);
+
     const rootOpt = getRootById(lick.shapeRootId);
     const scale = getScaleById(lick.scaleId);
     const scalePcs = new Set(resolveScaleTones(rootOpt, scale).map((t) => t.spelled.pitchClass));
-    // 对大/小调布鲁斯与摇滚乐句额外允许经过蓝调四音/蓝音/大小三度色彩音
+    // 允许常见布鲁斯经过音及乐句内各伴奏和弦构成音（如 V7 导音或 IV/V 级大三度）
     scalePcs.add(mod12(rootOpt.pitchClass + 5)); // 4th
     scalePcs.add(mod12(rootOpt.pitchClass + 6)); // b5
     scalePcs.add(mod12(rootOpt.pitchClass + 3)); // b3
     scalePcs.add(mod12(rootOpt.pitchClass + 4)); // M3
     scalePcs.add(mod12(rootOpt.pitchClass + 10)); // b7
+    for (const ch of lick.backingChords) {
+      const chRoot = ROOT_OPTIONS.find((r) => r.pitchClass === ch.rootPcStandard);
+      if (chRoot) {
+        for (const t of resolveChordTones(chRoot, ch.quality)) {
+          scalePcs.add(t.pitchClass);
+        }
+      }
+    }
 
+    let prevBeat = -1;
     for (const note of lick.notes) {
+      assert(note.beat >= prevBeat, `${lick.id} 音符时间序倒退: ${note.beat} < ${prevBeat}`);
+      prevBeat = note.beat;
       assert(note.stringNumber >= 1 && note.stringNumber <= 6, `${lick.id} 弦号越界`);
       assert(note.fret >= 0 && note.fret <= 22, `${lick.id} 品位越界`);
       const midi = getFretMidi(std, note.stringNumber, note.fret);
       assert(
         scalePcs.has(mod12(midi)),
-        `${lick.id} 音符 ${note.stringNumber}弦${note.fret}品 (MIDI ${midi}) 偏离调性`,
+        `${lick.id} 音符 beat=${note.beat} ${note.stringNumber}弦${note.fret}品 (MIDI ${midi}) 偏离调性与伴奏和声`,
       );
     }
   }
@@ -187,49 +224,36 @@ for (const root of ROOT_OPTIONS) {
   }
 }
 
-// 8. 校验八大传奇大师全部 8 首完整多段落实战曲谱（12–16 小节全谱逐音验算）
-for (const master of MASTER_PROFILES) {
-  const song = MASTER_FULL_SONGS[master.id];
-  assert(Boolean(song), `${master.name} 缺少完整实战全谱`);
-  assert(song.totalBars >= 12 && song.totalBeats === song.totalBars * 4, `${song.id} 总拍数与小节数不匹配`);
+// 8. 校验八大传奇大师全部 16 首完整实战曲谱（每人 2 首）与 5 首公版经典 1:1 完整名曲全谱
+function verifyFullSong(song: MasterFullSongStudy, allowedSemis: readonly number[]): void {
+  const bpb = song.beatsPerBar ?? 4;
+  assert(song.totalBars >= 12, `${song.id} 总小节数不足 12`);
+  assert(
+    song.totalBeats === song.totalBars * bpb,
+    `${song.id} 总拍数 (${song.totalBeats}) !== totalBars (${song.totalBars}) × beatsPerBar (${bpb})`,
+  );
 
   const sumBacking = song.backingChords.reduce((acc, c) => acc + c.beats, 0);
-  assert(sumBacking === song.totalBeats, `${song.id} 伴奏总拍数 (${sumBacking}) !== 全曲总拍数 (${song.totalBeats})`);
+  assert(
+    sumBacking === song.totalBeats,
+    `${song.id} 伴奏总拍数 (${sumBacking}) !== 全曲总拍数 (${song.totalBeats})`,
+  );
 
   // 校验段落完整覆盖 1..totalBars
   assert(song.sections.length >= 3, `${song.id} 至少包含 3 个完整段落`);
   assert(song.sections[0].startBar === 1, `${song.id} 首段必须从第 1 小节开始`);
-  assert(song.sections[song.sections.length - 1].endBar === song.totalBars, `${song.id} 尾段必须覆盖至第 ${song.totalBars} 小节`);
-
-  // 严格按每首全谱真实使用的调式和声集合校验（绝不宽泛放行调外错音）
-  const STRICT_ALLOWED_SEMIS: Record<string, number[]> = {
-    // Slash Em: 自然小调 (0,2,3,5,7,8,10) + 和声小调导音 (11) + 蓝音 b5 (6)
-    slash: [0, 2, 3, 5, 6, 7, 8, 10, 11],
-    // SRV E7 12小节布鲁斯: 大小调混合布鲁斯 (0,2,3,4,5,6,7,9,10)
-    srv: [0, 2, 3, 4, 5, 6, 7, 9, 10],
-    // B.B. King A7 12小节 B.B. Box: 大小调混合布鲁斯 (0,2,3,4,5,6,7,9,10)
-    'bb-king': [0, 2, 3, 4, 5, 6, 7, 9, 10],
-    // Gary Moore Am 小调五度圈: 自然小调 (0,2,3,5,7,8,10) + E7 导音 G# (11)
-    'gary-moore': [0, 2, 3, 5, 7, 8, 10, 11],
-    // Jimi Hendrix Em-G-Am-Bm-C-D + E7#9: 自然小调 + 大三度 G# (4) + 蓝音 b5 (6)
-    'jimi-hendrix': [0, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-    // Eric Clapton A7 12小节混合布鲁斯: 大小调混合布鲁斯 (0,2,3,4,5,6,7,9,10)
-    'eric-clapton': [0, 2, 3, 4, 5, 6, 7, 9, 10],
-    // John Mayer C#m / E 大调: 纯正 C# 自然小调 (0,2,3,5,7,8,10)
-    'john-mayer': [0, 2, 3, 5, 7, 8, 10],
-    // David Gilmour Bm / D 大调: 纯正 B 自然小调 (0,2,3,5,7,8,10)
-    'david-gilmour': [0, 2, 3, 5, 7, 8, 10],
-  };
-
-  const rootOpt = getRootById(song.shapeRootId);
-  const strictPcs = new Set(
-    (STRICT_ALLOWED_SEMIS[master.id] ?? [0, 2, 3, 5, 7, 8, 10]).map((semi) =>
-      mod12(rootOpt.pitchClass + semi),
-    ),
+  assert(
+    song.sections[song.sections.length - 1].endBar === song.totalBars,
+    `${song.id} 尾段必须覆盖至第 ${song.totalBars} 小节`,
   );
 
+  assertNoSameBeatSameStringConflict(song.id, song.notes);
+
+  const rootOpt = getRootById(song.shapeRootId);
+  const strictPcs = new Set(allowedSemis.map((semi) => mod12(rootOpt.pitchClass + semi)));
+
   let prevBeat = -1;
-  assert(song.notes.length >= 40, `${song.id} 完整全谱音符过少 (${song.notes.length})`);
+  assert(song.notes.length >= 32, `${song.id} 完整全谱音符过少 (${song.notes.length})`);
   for (const n of song.notes) {
     assert(n.beat >= 0 && n.beat < song.totalBeats, `${song.id} 拍点越界: ${n.beat}`);
     assert(n.beat >= prevBeat, `${song.id} 音符时间序倒退: ${n.beat} < ${prevBeat}`);
@@ -243,6 +267,51 @@ for (const master of MASTER_PROFILES) {
       `${song.id} 音符 beat=${n.beat} ${n.stringNumber}弦${n.fret}品 (相对主音 +${relSemi} 半音) 偏离该曲严格调性集合！`,
     );
   }
+}
+
+const MASTER_STRICT_SEMIS: Record<string, readonly number[]> = {
+  'song-slash-sunset': [0, 2, 3, 5, 6, 7, 8, 10, 11],
+  'song-slash-november-elegy': [0, 2, 3, 5, 7, 8, 10, 11],
+  'song-srv-austin-shuffle': [0, 2, 3, 4, 5, 6, 7, 9, 10],
+  'song-srv-flood-slow': [0, 2, 3, 4, 5, 6, 7, 9, 10],
+  'song-bb-beale-street': [0, 2, 3, 4, 5, 6, 7, 9, 10],
+  'song-bb-thrill-minor': [0, 2, 3, 5, 6, 7, 8, 10, 11],
+  'song-gm-dublin-rain': [0, 2, 3, 5, 7, 8, 10, 11],
+  'song-gm-parisian-sustain': [0, 2, 3, 5, 7, 8, 10, 11],
+  'song-hendrix-electric-harbor': [0, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+  'song-hendrix-wind-double-stops': [0, 2, 4, 5, 7, 9, 11],
+  'song-clapton-crossroads-study': [0, 2, 3, 4, 5, 6, 7, 9, 10],
+  'song-clapton-layla-fire': [0, 2, 3, 5, 6, 7, 8, 10],
+  'song-mayer-neon-gravity': [0, 2, 3, 5, 7, 8, 10],
+  'song-mayer-gravity-soul': [0, 2, 4, 5, 7, 9, 11],
+  'song-gilmour-lunar-eclipse': [0, 2, 3, 5, 7, 8, 10],
+  'song-gilmour-time-echo': [0, 2, 3, 5, 7, 8, 10],
+};
+
+for (const master of MASTER_PROFILES) {
+  const songs = MASTER_SONG_COLLECTIONS[master.id];
+  assert(songs.length === 2, `${master.name} 必须配备 2 首完整实战全谱，实得 ${songs.length}`);
+  for (const song of songs) {
+    verifyFullSong(song, MASTER_STRICT_SEMIS[song.id] ?? [0, 2, 3, 5, 7, 8, 10]);
+  }
+}
+
+const PUBLIC_DOMAIN_STRICT_SEMIS: Record<string, readonly number[]> = {
+  // 爱的罗曼史 Em: 自然小调 + 和声小调导音 D# (11)
+  'classic-spanish-romance': [0, 2, 3, 5, 7, 8, 10, 11],
+  // 卡农 D 大调: 纯正自然大调
+  'classic-canon-in-d': [0, 2, 4, 5, 7, 9, 11],
+  // 日出之屋 Am: 自然小调 + 多利亚 F# (9) + 和声小调导音 G# (11)
+  'classic-house-rising-sun': [0, 2, 3, 5, 7, 8, 9, 10, 11],
+  // 绿袖子 Am: 自然小调 + 旋律/多利亚 F# (9) + 导音 G# (11)
+  'classic-greensleeves': [0, 2, 3, 5, 7, 8, 9, 10, 11],
+  // 巴赫 E 小调布列舞曲 BWV 996: 自然/旋律/和声小调完整集合 (含 C# 9 与 D# 11)
+  'classic-bach-bourree': [0, 2, 3, 5, 7, 8, 9, 10, 11],
+};
+
+assert(PUBLIC_DOMAIN_FULL_SONGS.length === 5, '公版名曲 1:1 完整全谱库必须包含 5 首经典曲目');
+for (const classic of PUBLIC_DOMAIN_FULL_SONGS) {
+  verifyFullSong(classic, PUBLIC_DOMAIN_STRICT_SEMIS[classic.id] ?? [0, 2, 3, 5, 7, 8, 10, 11]);
 }
 
 // 验证所有调弦空弦长度

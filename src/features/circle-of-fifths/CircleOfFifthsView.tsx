@@ -170,7 +170,7 @@ function buildCircleQuizQuestion(): QuizQuestion {
       prompt: `${entry.majorDisplay} 大调（关系小调 ${entry.minorDisplay}）的调号包含几个升降号？`,
       options: pickDistractors(answer, pool),
       answer,
-      explanation: `${entry.majorDisplay} 大调位于五度圈第 ${idx} 点方向，调号为 ${entry.signatureLabel}。`,
+      explanation: `${entry.majorDisplay} 大调位于五度圈第 ${idx === 0 ? 12 : idx} 点方向，调号为 ${entry.signatureLabel}。`,
     };
   }
 

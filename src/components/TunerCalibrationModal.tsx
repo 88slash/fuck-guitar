@@ -7,7 +7,7 @@
  * 3. 「音源 YIN 自检」一键验证全部 4 套本地真实 MP3 多采样基频精度。
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -46,15 +46,38 @@ export const TunerCalibrationModal: React.FC<TunerCalibrationModalProps> = ({
     Record<string, { expectedHz: number; measuredHz: number | null; semitoneCorrection: number }>
   >(() => guitarAudio.getCalibrationReport());
   const [activeString, setActiveString] = useState<number | null>(null);
+  const pluckTimerRef = useRef<number | null>(null);
 
   const mic = useMicTuner(tuning);
 
-  // 关闭弹窗或切换标签时自动释放麦克风，避免后台持续占用
+  // 关闭弹窗或切换标签时自动释放麦克风（含权限请求阶段），避免后台持续占用
   useEffect(() => {
-    if (!open && mic.status === 'listening') {
+    if (!open && (mic.status === 'listening' || mic.status === 'requesting')) {
       mic.stop();
     }
   }, [open, mic]);
+
+  useEffect(() => {
+    return () => {
+      if (pluckTimerRef.current !== null) {
+        window.clearTimeout(pluckTimerRef.current);
+      }
+    };
+  }, []);
+
+  // 支持按 Escape 键快速关闭调音器弹窗
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        mic.stop();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, mic, onClose]);
 
   if (!open) return null;
 
@@ -63,8 +86,12 @@ export const TunerCalibrationModal: React.FC<TunerCalibrationModalProps> = ({
   const handlePluckReference = (stringNumber: number, midi: number) => {
     setActiveString(stringNumber);
     guitarAudio.playGuitarNote({ midi, duration: 2.8, velocity: 0.9 });
-    window.setTimeout(() => {
+    if (pluckTimerRef.current !== null) {
+      window.clearTimeout(pluckTimerRef.current);
+    }
+    pluckTimerRef.current = window.setTimeout(() => {
       setActiveString((prev) => (prev === stringNumber ? null : prev));
+      pluckTimerRef.current = null;
     }, 1200);
   };
 
@@ -149,7 +176,9 @@ export const TunerCalibrationModal: React.FC<TunerCalibrationModalProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => {
-                  if (item.id !== 'mic' && mic.status === 'listening') mic.stop();
+                  if (item.id !== 'mic' && (mic.status === 'listening' || mic.status === 'requesting')) {
+                    mic.stop();
+                  }
                   setTab(item.id);
                 }}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 font-medium transition cursor-pointer ${

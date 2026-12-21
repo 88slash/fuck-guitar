@@ -8,7 +8,9 @@
  *      每一拍、每颗弦品、每次推弦幅度与颤音均经过数学验算，可直接整首演奏或按段落 A-B 循环跟练。
  */
 
+import type { GuitarToneId } from '../core/audio-engine';
 import type { BackingBarChord, LickNote, MasterId } from './master-styles';
+import { MASTER_SECONDARY_SONGS } from './master-songs-extra';
 
 export interface IconicTrackReference {
   songTitle: string;
@@ -31,17 +33,28 @@ export interface SongSectionMeta {
 
 export interface MasterFullSongStudy {
   id: string;
-  masterId: MasterId;
+  masterId: MasterId | 'public-domain';
   title: string;
   englishTitle: string;
   inspiredBy: string;
+  /** 公版名曲标识与作曲家（用于 1:1 真实完整吉他谱库） */
+  isPublicDomainClassic?: boolean;
+  composer?: string;
   shapeRootId: string;
   scaleId: string;
   bpm: number;
+  /** 每小节拍数（默认 4；3/4 华尔兹用 3，6/8 复合拍用 6 或 3） */
+  beatsPerBar?: number;
+  /** 拍号与律动展示标签（如 "4/4 直拍" / "3/4 古典分解" / "12/8 摇摆"） */
+  meterLabel?: string;
   totalBars: number;
   totalBeats: number;
   feel: 'straight' | 'shuffle';
-  difficulty: '进阶' | '高阶' | '大师级';
+  difficulty: '入门' | '进阶' | '高阶' | '大师级';
+  /** 可选推荐音色（如原声钢弦、尼龙古典吉他、电吉他摇滚主音） */
+  recommendedToneId?: GuitarToneId;
+  /** 伴奏模式：完整乐队（鼓+贝斯+和弦） / 轻原声 / 纯独奏吉他（古典/指弹独奏不加架子鼓） */
+  backingStyle?: 'band' | 'acoustic-bass' | 'solo-guitar';
   overview: string;
   /** 真实代表名曲精准乐理档案 */
   iconicTracks: readonly IconicTrackReference[];
@@ -49,7 +62,7 @@ export interface MasterFullSongStudy {
   sections: readonly SongSectionMeta[];
   /** 逐小节伴奏和弦（beats 总和严格等于 totalBeats） */
   backingChords: readonly BackingBarChord[];
-  /** 完整 12–16 小节逐音六线谱事件 */
+  /** 完整多小节逐音六线谱事件 */
   notes: readonly LickNote[];
 }
 
@@ -1104,4 +1117,18 @@ export const MASTER_FULL_SONGS: Record<MasterId, MasterFullSongStudy> = {
       { beat: 61.0, durationBeats: 3.0, stringNumber: 1, fret: 7, vibrato: 'wide', annotation: '太空回声归于 B4' },
     ],
   },
+};
+
+/**
+ * 每位大师的多首完整实战全谱合集（目前每位大师配备 2 首不同调性/律动的完整多段落吉他谱）
+ */
+export const MASTER_SONG_COLLECTIONS: Record<MasterId, readonly MasterFullSongStudy[]> = {
+  slash: [MASTER_FULL_SONGS.slash, MASTER_SECONDARY_SONGS.slash],
+  srv: [MASTER_FULL_SONGS.srv, MASTER_SECONDARY_SONGS.srv],
+  'bb-king': [MASTER_FULL_SONGS['bb-king'], MASTER_SECONDARY_SONGS['bb-king']],
+  'gary-moore': [MASTER_FULL_SONGS['gary-moore'], MASTER_SECONDARY_SONGS['gary-moore']],
+  'jimi-hendrix': [MASTER_FULL_SONGS['jimi-hendrix'], MASTER_SECONDARY_SONGS['jimi-hendrix']],
+  'eric-clapton': [MASTER_FULL_SONGS['eric-clapton'], MASTER_SECONDARY_SONGS['eric-clapton']],
+  'john-mayer': [MASTER_FULL_SONGS['john-mayer'], MASTER_SECONDARY_SONGS['john-mayer']],
+  'david-gilmour': [MASTER_FULL_SONGS['david-gilmour'], MASTER_SECONDARY_SONGS['david-gilmour']],
 };

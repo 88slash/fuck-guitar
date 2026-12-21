@@ -20,6 +20,7 @@ import {
   RotateCcw,
   Trash2,
 } from 'lucide-react';
+import { StudioSelect } from '../../components/StudioSelect';
 import {
   type LinkedModuleId,
   ROUTINE_TEMPLATES,
@@ -194,7 +195,7 @@ export const PracticeRoutineView: React.FC<PracticeRoutineViewProps> = ({
                         : 'bg-white/[0.05] text-[#8E96A8]'
                     }`}
                   >
-                    {beats}/4
+                    {beats === 6 ? '6/8' : `${beats}/4`}
                   </button>
                 ))}
               </div>
@@ -324,7 +325,7 @@ export const PracticeRoutineView: React.FC<PracticeRoutineViewProps> = ({
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono-num text-xs font-bold text-[#D9A05B]">
-                        0{idx + 1}
+                        {String(idx + 1).padStart(2, '0')}
                       </span>
                       <span className="text-sm font-semibold text-[#F5F3EE]">{blk.title}</span>
                       <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-[#C5CDDA]">
@@ -345,16 +346,18 @@ export const PracticeRoutineView: React.FC<PracticeRoutineViewProps> = ({
                     <button
                       type="button"
                       title="上移"
+                      disabled={idx === 0}
                       onClick={() => routine.moveBlock(idx, -1)}
-                      className="rounded-lg border border-white/10 p-1.5 text-[#8E96A8] hover:text-white cursor-pointer"
+                      className="rounded-lg border border-white/10 p-1.5 text-[#8E96A8] hover:text-white disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
                     >
                       <ArrowUp className="h-3.5 w-3.5" />
                     </button>
                     <button
                       type="button"
                       title="下移"
+                      disabled={idx === routine.blocks.length - 1}
                       onClick={() => routine.moveBlock(idx, 1)}
-                      className="rounded-lg border border-white/10 p-1.5 text-[#8E96A8] hover:text-white cursor-pointer"
+                      className="rounded-lg border border-white/10 p-1.5 text-[#8E96A8] hover:text-white disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
                     >
                       <ArrowDown className="h-3.5 w-3.5" />
                     </button>
@@ -411,20 +414,21 @@ export const PracticeRoutineView: React.FC<PracticeRoutineViewProps> = ({
             </label>
 
             <div className="grid grid-cols-3 gap-2.5">
-              <label className="block space-y-1.5">
-                <span className="text-[#9BA3B4]">关联模块</span>
-                <select
+              <div className="block space-y-1.5">
+                <span className="block text-[#9BA3B4]">关联模块</span>
+                <StudioSelect
+                  ariaLabel="选择关联模块"
                   value={newModule}
-                  onChange={(e) => setNewModule(e.target.value as LinkedModuleId)}
-                  className="w-full rounded-xl border border-white/10 bg-[#0F1117] px-2.5 py-2.5 text-xs text-[#F5F3EE] outline-none"
-                >
-                  {(Object.keys(MODULE_LABELS) as LinkedModuleId[]).map((id) => (
-                    <option key={id} value={id}>
-                      {MODULE_LABELS[id]}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  onChange={setNewModule}
+                  size="md"
+                  menuMinWidth={160}
+                  className="w-full !bg-[#0F1117] !py-2.5"
+                  options={(Object.keys(MODULE_LABELS) as LinkedModuleId[]).map((id) => ({
+                    value: id,
+                    label: MODULE_LABELS[id],
+                  }))}
+                />
+              </div>
 
               <label className="block space-y-1.5">
                 <span className="text-[#9BA3B4]">时长 (分钟)</span>

@@ -85,6 +85,14 @@ const CHORD_INTERVAL_MAP: Record<ChordQuality, readonly string[]> = {
   dom9: ['1', '3', '5', 'b7', '2'],
 };
 
+/**
+ * 依据精确根音与和弦品质（含布鲁斯属七或外借和弦）实时解析精准拼写的和弦内音序列
+ */
+export function resolveChordTones(rootOption: RootOption, quality: ChordQuality): SpelledNote[] {
+  const keys = CHORD_INTERVAL_MAP[quality] ?? CHORD_INTERVAL_MAP.maj;
+  return keys.map((key) => spellInterval(rootOption, INTERVALS[key]));
+}
+
 const CHORD_SUFFIX_MAP: Record<ChordQuality, string> = {
   maj: '',
   min: 'm',

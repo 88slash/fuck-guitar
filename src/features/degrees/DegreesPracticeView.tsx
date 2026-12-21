@@ -29,6 +29,7 @@ import {
   type HarmonicFunction,
   type KeyModeType,
   PROGRESSION_PRESETS,
+  resolveChordTones,
 } from '../../core/chords';
 import {
   getRootById,
@@ -83,12 +84,13 @@ export const DegreesPracticeView: React.FC<DegreesPracticeViewProps> = ({
 
   const timerRef = useRef<number | null>(null);
   const isPlayingRef = useRef<boolean>(false);
+  const playStepRef = useRef<(stepIdx: number) => void>(() => {});
 
   // 级数耳力听辨状态
   const [earType, setEarType] = useState<EarDrillType>('chord-degree');
   const [targetDegree, setTargetDegree] = useState<number>(4);
   const [earStatus, setEarStatus] = useState<'idle' | 'correct' | 'wrong'>('idle');
-  const [earFeedback, setEarFeedback] = useState<string>('点击“播放调性建立与考题”，凭听感判断所听级数');
+  const [earFeedback, setEarFeedback] = useState<string>('点击「播放下一题」，凭听感判断所听级数');
   const [earCorrect, setEarCorrect] = useState<number>(0);
   const [earTotal, setEarTotal] = useState<number>(0);
   const [earStreak, setEarStreak] = useState<number>(0);
@@ -136,11 +138,20 @@ export const DegreesPracticeView: React.FC<DegreesPracticeViewProps> = ({
     [tuning, focusedChord.root.pitchClass, activeQuality],
   );
 
-  // 在主指板上实时点亮当前级数和弦的全部和弦内音（R / 3 / 5 / 7），助你练习精准瞄准内音即兴！
+  // 在主指板上实时点亮当前级数和弦的全部和弦内音（严格基于 activeQuality，修复布鲁斯 I7/IV7 与小调 V7 内音偏差）
   const chordToneMarkers = useMemo<FretboardMarker[]>(() => {
-    const notes = useSevenths ? focusedChord.seventhNotes : focusedChord.triadNotes;
-    const roleOrder: ('root' | 'third' | 'fifth' | 'seventh')[] = ['root', 'third', 'fifth', 'seventh'];
-    const pcInfo = new Map<number, { label: string; role: 'root' | 'third' | 'fifth' | 'seventh' }>();
+    const notes = resolveChordTones(focusedChord.rootOption, activeQuality);
+    const roleOrder: ('root' | 'third' | 'fifth' | 'seventh' | 'tension')[] = [
+      'root',
+      'third',
+      'fifth',
+      'seventh',
+      'tension',
+    ];
+    const pcInfo = new Map<
+      number,
+      { label: string; role: 'root' | 'third' | 'fifth' | 'seventh' | 'tension' }
+    >();
     notes.forEach((n, idx) => {
       pcInfo.set(n.pitchClass, {
         label: n.displayName,
@@ -164,7 +175,7 @@ export const DegreesPracticeView: React.FC<DegreesPracticeViewProps> = ({
       }
     }
     return list;
-  }, [tuning, focusedChord, useSevenths]);
+  }, [tuning, focusedChord.rootOption, activeQuality]);
 
   const stopProgression = useCallback(() => {
     isPlayingRef.current = false;
@@ -180,6 +191,15 @@ export const DegreesPracticeView: React.FC<DegreesPracticeViewProps> = ({
   useEffect(() => {
     return () => stopProgression();
   }, [stopProgression]);
+
+  // 调弦变更时安全停播，避免旧调弦和弦把位错音
+  const prevTuningRef = useRef(tuning.id);
+  useEffect(() => {
+    if (prevTuningRef.current !== tuning.id) {
+      prevTuningRef.current = tuning.id;
+      if (isPlayingRef.current) stopProgression();
+    }
+  }, [tuning.id, stopProgression]);
 
   // 切换预设进行
   const handleSelectPreset = (presetId: string) => {
@@ -210,7 +230,7 @@ export const DegreesPracticeView: React.FC<DegreesPracticeViewProps> = ({
       if (!isPlayingRef.current || progressionSteps.length === 0) return;
       if (stepIdx >= progressionSteps.length) {
         if (loopOn) {
-          playStepAt(0);
+          playStepRef.current(0);
         } else {
           stopProgression();
         }
@@ -265,11 +285,15 @@ export const DegreesPracticeView: React.FC<DegreesPracticeViewProps> = ({
       }
 
       timerRef.current = window.setTimeout(() => {
-        playStepAt(stepIdx + 1);
+        playStepRef.current(stepIdx + 1);
       }, totalDurationSec * 1000);
     },
     [progressionSteps, diatonicChords, useSevenths, tuning, bpm, feel, loopOn, stopProgression],
   );
+
+  useEffect(() => {
+    playStepRef.current = playStepAt;
+  }, [playStepAt]);
 
   const startProgression = () => {
     if (progressionSteps.length === 0) return;
@@ -335,6 +359,7 @@ export const DegreesPracticeView: React.FC<DegreesPracticeViewProps> = ({
   }, [playEarPrompt]);
 
   const handleEarGuess = (deg: number) => {
+    if (earStatus === 'correct') return;
     setEarTotal((t) => t + 1);
     const chosen = diatonicChords[(deg - 1) % 7];
     const correctChord = diatonicChords[(targetDegree - 1) % 7];
@@ -387,7 +412,10 @@ export const DegreesPracticeView: React.FC<DegreesPracticeViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setSubTab('ear-drill')}
+                onClick={() => {
+                  stopProgression();
+                  setSubTab('ear-drill');
+                }}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-medium transition cursor-pointer ${
                   subTab === 'ear-drill'
                     ? 'bg-[#D9A05B] text-[#0B0C0F]'
@@ -777,16 +805,19 @@ export const DegreesPracticeView: React.FC<DegreesPracticeViewProps> = ({
             {diatonicChords.map((chord) => {
               const isSolved = earStatus === 'correct' && chord.degree === targetDegree;
               return (
-                <button
-                  key={`ear-${chord.degree}`}
-                  type="button"
-                  onClick={() => handleEarGuess(chord.degree)}
-                  className={`rounded-2xl border p-4 text-center transition cursor-pointer ${
-                    isSolved
-                      ? 'border-[#3FA47B] bg-[#3FA47B]/20 text-[#E7FFF3]'
-                      : 'border-white/[0.08] bg-[#141720] hover:border-[#D9A05B] hover:bg-[#D9A05B]/12'
-                  }`}
-                >
+                  <button
+                    key={`ear-${chord.degree}`}
+                    type="button"
+                    disabled={earStatus === 'correct'}
+                    onClick={() => handleEarGuess(chord.degree)}
+                    className={`rounded-2xl border p-4 text-center transition ${
+                      isSolved
+                        ? 'border-[#3FA47B] bg-[#3FA47B]/20 text-[#E7FFF3]'
+                        : earStatus === 'correct'
+                          ? 'border-white/[0.06] bg-[#141720]/50 opacity-60 cursor-default'
+                          : 'border-white/[0.08] bg-[#141720] hover:border-[#D9A05B] hover:bg-[#D9A05B]/12 cursor-pointer'
+                    }`}
+                  >
                   <div className="font-mono-num text-xs text-[#D9A05B]">
                     第 {chord.degree} 级
                   </div>

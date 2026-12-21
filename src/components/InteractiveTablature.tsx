@@ -7,10 +7,11 @@
  * 2. 播放时实时同步推进垂直游标，点击六线谱中任意音符即可单独慢听该音及其推弦/颤音技法。
  */
 
-import React from 'react';
+import React, { useMemo } from 'react';
 import type { BackingBarChord, LickNote } from '../data/master-styles';
 import {
   FLAT_DISPLAY_NAMES,
+  midiToNoteName,
   mod12,
   SHARP_DISPLAY_NAMES,
 } from '../core/music-theory';
@@ -20,13 +21,16 @@ interface InteractiveTablatureProps {
   notes: readonly LickNote[];
   backingChords: readonly BackingBarChord[];
   totalBeats: number;
+  beatsPerBar?: number;
   tuning: TuningPreset;
   /** 标准调弦到当前调弦的整体半音偏移（用于准确标出实响和弦名） */
   tuningShiftSemitones: number;
   /** 当前播放进度拍数（null 表示未播放） */
   currentBeat: number | null;
-  /** 当前高亮音符索引 */
-  activeNoteIndex: number | null;
+  /** 当前高亮音符索引（单音兼容） */
+  activeNoteIndex?: number | null;
+  /** 同拍双音/多音高亮索引集合 */
+  activeNoteIndices?: readonly number[] | ReadonlySet<number> | null;
   /** 点击单个音符进行慢速单音试听 */
   onNoteClick: (note: LickNote, index: number) => void;
 }
@@ -59,10 +63,12 @@ export const InteractiveTablature: React.FC<InteractiveTablatureProps> = React.m
     notes,
     backingChords,
     totalBeats,
+    beatsPerBar = 4,
     tuning,
     tuningShiftSemitones,
     currentBeat,
-    activeNoteIndex,
+    activeNoteIndex = null,
+    activeNoteIndices = null,
     onNoteClick,
   }) {
     const viewWidth = 1080;
@@ -94,9 +100,23 @@ export const InteractiveTablature: React.FC<InteractiveTablatureProps> = React.m
       });
     }, [backingChords, tuningShiftSemitones, chordNames]);
 
-    const stringLabels = tuning.id === 'eb-standard'
-      ? ['e♭', 'B♭', 'G♭', 'D♭', 'A♭', 'E♭']
-      : ['e', 'B', 'G', 'D', 'A', 'E'];
+    const activeIndexSet = useMemo(() => {
+      const set = new Set<number>();
+      if (activeNoteIndex !== null && activeNoteIndex !== undefined) set.add(activeNoteIndex);
+      if (activeNoteIndices) {
+        for (const i of activeNoteIndices) set.add(i);
+      }
+      return set;
+    }, [activeNoteIndex, activeNoteIndices]);
+
+    const stringLabels = useMemo(
+      () =>
+        tuning.openMidisHighToLow.map((midi, idx) => {
+          const name = midiToNoteName(midi, tuning.preferFlats, true).replace(/\d+$/, '');
+          return idx === 0 ? `${name[0].toLowerCase()}${name.slice(1)}` : name;
+        }),
+      [tuning.openMidisHighToLow, tuning.preferFlats],
+    );
 
     return (
       <div className="w-full overflow-x-auto select-none">
@@ -161,7 +181,7 @@ export const InteractiveTablature: React.FC<InteractiveTablatureProps> = React.m
           {/* 节拍辅助竖线与小节线 */}
           {Array.from({ length: totalBeats + 1 }, (_, b) => {
             const x = beatToX(b);
-            const isBarLine = b % 4 === 0;
+            const isBarLine = b % beatsPerBar === 0;
             return (
               <line
                 key={`beat-${b}`}
@@ -221,7 +241,7 @@ export const InteractiveTablature: React.FC<InteractiveTablatureProps> = React.m
           {notes.map((note, idx) => {
             const x = beatToX(note.beat) + 12;
             const y = stringToY(note.stringNumber);
-            const isActive = activeNoteIndex === idx;
+            const isActive = activeIndexSet.has(idx);
             const hasBend =
               note.articulation === 'bend' ||
               note.articulation === 'bend-release' ||
@@ -322,6 +342,20 @@ export const InteractiveTablature: React.FC<InteractiveTablatureProps> = React.m
                     fill="#7EB0E6"
                   >
                     {note.articulation === 'hammer' ? 'H' : 'P'}
+                  </text>
+                )}
+
+                {note.articulation === 'palm-mute' && (
+                  <text
+                    x={x}
+                    y={topStringY - 24}
+                    textAnchor="middle"
+                    className="font-mono-num"
+                    fontSize="8.5"
+                    fontWeight="700"
+                    fill="#9EA7B8"
+                  >
+                    P.M.
                   </text>
                 )}
 

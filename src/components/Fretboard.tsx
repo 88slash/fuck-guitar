@@ -8,7 +8,7 @@
  *    每个交点均可直接点击试听对应精准 MIDI 音高，并支持鬼影音阶参考、当前演奏光标与八度几何连线。
  */
 
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { guitarAudio } from '../core/audio-engine';
 import {
   formatFrequency,
@@ -60,6 +60,8 @@ interface FretboardProps {
   markers?: readonly FretboardMarker[];
   /** 当前正在发声或高亮的格点键，格式 `${stringNumber}-${fret}` */
   activeCellKey?: string | null;
+  /** 支持同拍多音/双音同时高亮的格点键集合 */
+  activeCellKeys?: readonly string[] | ReadonlySet<string> | null;
   /** 可选几何连线（用于八度连线、音程形状可视化） */
   connectors?: readonly FretConnector[];
   /** 是否允许点击任意格点触发试听/交互 */
@@ -112,6 +114,7 @@ export const Fretboard: React.FC<FretboardProps> = React.memo(function Fretboard
   maxFret = 22,
   markers = [],
   activeCellKey = null,
+  activeCellKeys = null,
   connectors = [],
   interactive = true,
   playSoundOnClick = true,
@@ -119,8 +122,30 @@ export const Fretboard: React.FC<FretboardProps> = React.memo(function Fretboard
   highlightFretRange = null,
   onFretClick,
 }) {
-  const [recentPluck, setRecentPluck] = useState<LastPluckedInfo | null>(null);
+  const [recentPluck, setRecentPluck] = useState<{ tuningId: string; info: LastPluckedInfo } | null>(null);
   const [flashCell, setFlashCell] = useState<string | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const svgIdPrefix = useId().replace(/:/g, '');
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+      }
+    };
+  }, []);
+
+  const visibleRecentPluck = recentPluck?.tuningId === tuning.id ? recentPluck.info : null;
+
+  const activeKeySet = useMemo(() => {
+    const set = new Set<string>();
+    if (activeCellKey) set.add(activeCellKey);
+    if (activeCellKeys) {
+      for (const k of activeCellKeys) set.add(k);
+    }
+    return set;
+  }, [activeCellKey, activeCellKeys]);
 
   const strings = useMemo(() => buildStringsForTuning(tuning), [tuning]);
 
@@ -187,10 +212,14 @@ export const Fretboard: React.FC<FretboardProps> = React.memo(function Fretboard
       }
 
       const key = `${stringNumber}-${fret}`;
-      setRecentPluck(info);
+      setRecentPluck({ tuningId: tuning.id, info });
       setFlashCell(key);
-      window.setTimeout(() => {
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+      }
+      flashTimerRef.current = window.setTimeout(() => {
         setFlashCell((prev) => (prev === key ? null : prev));
+        flashTimerRef.current = null;
       }, 420);
 
       onFretClick?.(info);
@@ -198,9 +227,35 @@ export const Fretboard: React.FC<FretboardProps> = React.memo(function Fretboard
     [interactive, tuning, playSoundOnClick, onFretClick],
   );
 
+  // 窄屏横向溢出时，自动把高亮把位居中滚动至可见区域
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container || !highlightFretRange) return;
+    if (container.scrollWidth <= container.clientWidth + 4) return;
+    const midFret = Math.round((highlightFretRange[0] + highlightFretRange[1]) / 2);
+    const centerRatio = getCellCenterX(Math.max(0, Math.min(maxFret, midFret))) / viewWidth;
+    const targetScrollLeft = Math.max(0, centerRatio * container.scrollWidth - container.clientWidth / 2);
+    container.scrollTo({ left: targetScrollLeft, behavior: 'smooth' });
+  }, [highlightFretRange, getCellCenterX, maxFret, viewWidth]);
+
+  const woodGradId = `${svgIdPrefix}-wood`;
+  const nutGradId = `${svgIdPrefix}-nut`;
+  const wireGradId = `${svgIdPrefix}-wire`;
+  const plainGradId = `${svgIdPrefix}-plain`;
+  const woundGradId = `${svgIdPrefix}-wound`;
+
+  const highlightBox = useMemo(() => {
+    if (!highlightFretRange) return null;
+    const startFret = Math.max(0, Math.min(maxFret, highlightFretRange[0]));
+    const endFret = Math.max(startFret, Math.min(maxFret, highlightFretRange[1]));
+    const x = startFret === 0 ? nutX - 36 : fretWires[Math.max(0, startFret - 1)];
+    const rightX = endFret === 0 ? nutX : fretWires[endFret];
+    return { x, width: Math.max(12, rightX - x) };
+  }, [highlightFretRange, maxFret, nutX, fretWires]);
+
   return (
     <div className="w-full select-none">
-      <div className="w-full overflow-x-auto pb-1">
+      <div ref={scrollContainerRef} className="w-full overflow-x-auto pb-1">
         <svg
           viewBox={`0 0 ${viewWidth} ${viewHeight}`}
           className="w-full min-w-[920px] h-auto block"
@@ -209,29 +264,29 @@ export const Fretboard: React.FC<FretboardProps> = React.memo(function Fretboard
         >
           <defs>
             {/* 玫瑰木/乌木高级指板渐变 */}
-            <linearGradient id="fretboardWood" x1="0%" y1="0%" x2="0%" y2="100%">
+            <linearGradient id={woodGradId} x1="0%" y1="0%" x2="0%" y2="100%">
               <stop offset="0%" stopColor="#1C1817" />
               <stop offset="50%" stopColor="#151212" />
               <stop offset="100%" stopColor="#1B1716" />
             </linearGradient>
             {/* 象牙琴枕渐变 */}
-            <linearGradient id="ivoryNut" x1="0%" y1="0%" x2="100%" y2="0%">
+            <linearGradient id={nutGradId} x1="0%" y1="0%" x2="100%" y2="0%">
               <stop offset="0%" stopColor="#D7CEBC" />
               <stop offset="50%" stopColor="#EFE8DA" />
               <stop offset="100%" stopColor="#BEB3A0" />
             </linearGradient>
             {/* 金属品丝高光 */}
-            <linearGradient id="fretWire" x1="0%" y1="0%" x2="0%" y2="100%">
+            <linearGradient id={wireGradId} x1="0%" y1="0%" x2="0%" y2="100%">
               <stop offset="0%" stopColor="#6D727D" />
               <stop offset="50%" stopColor="#A9B0BE" />
               <stop offset="100%" stopColor="#5D626D" />
             </linearGradient>
             {/* 高音光弦与低音缠绕弦渐变 */}
-            <linearGradient id="plainString" x1="0%" y1="0%" x2="0%" y2="100%">
+            <linearGradient id={plainGradId} x1="0%" y1="0%" x2="0%" y2="100%">
               <stop offset="0%" stopColor="#D8DCE6" />
               <stop offset="100%" stopColor="#8F96A4" />
             </linearGradient>
-            <linearGradient id="woundString" x1="0%" y1="0%" x2="0%" y2="100%">
+            <linearGradient id={woundGradId} x1="0%" y1="0%" x2="0%" y2="100%">
               <stop offset="0%" stopColor="#CBB79C" />
               <stop offset="100%" stopColor="#7C6D5A" />
             </linearGradient>
@@ -255,25 +310,16 @@ export const Fretboard: React.FC<FretboardProps> = React.memo(function Fretboard
             width={boardWidth}
             height={bottomY - topY + 28}
             rx={4}
-            fill="url(#fretboardWood)"
+            fill={`url(#${woodGradId})`}
             stroke="rgba(255,255,255,0.09)"
           />
 
           {/* 把位范围柔光提示框 */}
-          {highlightFretRange && (
+          {highlightBox && (
             <rect
-              x={
-                highlightFretRange[0] === 0
-                  ? nutX - openColWidth + 4
-                  : fretWires[Math.max(0, highlightFretRange[0] - 1)]
-              }
+              x={highlightBox.x}
               y={topY - 14}
-              width={
-                fretWires[Math.min(maxFret, highlightFretRange[1])] -
-                (highlightFretRange[0] === 0
-                  ? nutX - openColWidth + 4
-                  : fretWires[Math.max(0, highlightFretRange[0] - 1)])
-              }
+              width={highlightBox.width}
               height={bottomY - topY + 28}
               fill="rgba(217, 160, 91, 0.09)"
               stroke="rgba(217, 160, 91, 0.35)"
@@ -326,7 +372,7 @@ export const Fretboard: React.FC<FretboardProps> = React.memo(function Fretboard
               y1={topY - 14}
               x2={x}
               y2={bottomY + 14}
-              stroke="url(#fretWire)"
+              stroke={`url(#${wireGradId})`}
               strokeWidth={idx + 1 === 12 ? 2.4 : 1.7}
               opacity={0.78}
             />
@@ -339,7 +385,7 @@ export const Fretboard: React.FC<FretboardProps> = React.memo(function Fretboard
             width={7}
             height={bottomY - topY + 30}
             rx={1.5}
-            fill="url(#ivoryNut)"
+            fill={`url(#${nutGradId})`}
           />
 
           {/* 6 根吉他弦（上方 1 弦高音，下方 6 弦低音） */}
@@ -374,7 +420,7 @@ export const Fretboard: React.FC<FretboardProps> = React.memo(function Fretboard
                   y1={y}
                   x2={viewWidth - rightPadding}
                   y2={y}
-                  stroke={str.wound ? 'url(#woundString)' : 'url(#plainString)'}
+                  stroke={str.wound ? `url(#${woundGradId})` : `url(#${plainGradId})`}
                   strokeWidth={str.visualThickness}
                   opacity={0.86}
                 />
@@ -427,7 +473,7 @@ export const Fretboard: React.FC<FretboardProps> = React.memo(function Fretboard
               const cellWidth = Math.max(18, cellRight - cellLeft);
 
               const marker = markerMap.get(key);
-              const isActive = activeCellKey === key || flashCell === key;
+              const isActive = activeKeySet.has(key) || flashCell === key;
               const style = marker ? ROLE_STYLES[marker.role] : null;
               const radius = fret >= 16 ? 11.2 : 12.6;
 
@@ -581,14 +627,14 @@ export const Fretboard: React.FC<FretboardProps> = React.memo(function Fretboard
           </div>
 
           <div className="font-mono-num flex items-center gap-2 text-[#C8CFDC]">
-            {recentPluck ? (
+            {visibleRecentPluck ? (
               <>
                 <span className="rounded bg-white/[0.06] px-2 py-0.5 text-[#D9A05B]">
-                  {recentPluck.stringNumber} 弦 · {recentPluck.fret} 品
+                  {visibleRecentPluck.stringNumber} 弦 · {visibleRecentPluck.fret} 品
                 </span>
-                <span className="font-semibold text-[#F5F3EE]">{recentPluck.noteName}</span>
-                <span className="text-[#8D96A8]">{recentPluck.frequency}</span>
-                <span className="text-[#636B7C]">MIDI {recentPluck.midi}</span>
+                <span className="font-semibold text-[#F5F3EE]">{visibleRecentPluck.noteName}</span>
+                <span className="text-[#8D96A8]">{visibleRecentPluck.frequency}</span>
+                <span className="text-[#636B7C]">MIDI {visibleRecentPluck.midi}</span>
               </>
             ) : (
               <span className="text-[#6F7788]">点击指板任意弦品即可试听精准吉他实音（A4 = 440.00 Hz）</span>

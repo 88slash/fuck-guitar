@@ -24,8 +24,9 @@ import {
   Sliders,
   Volume2,
 } from 'lucide-react';
+import { StudioSelect, type StudioSelectOption } from './components/StudioSelect';
 import { TunerCalibrationModal } from './components/TunerCalibrationModal';
-import { GUITAR_TONE_PRESETS, guitarAudio } from './core/audio-engine';
+import { GUITAR_TONE_PRESETS, guitarAudio, type GuitarToneId } from './core/audio-engine';
 import type { KeyModeType } from './core/chords';
 import { getTuningById, TUNING_PRESETS } from './core/tunings';
 import { useAudioEngine } from './hooks/useAudioEngine';
@@ -104,6 +105,28 @@ export default function App() {
   const routine = usePracticeRoutine();
   const tuning = useMemo(() => getTuningById(tuningId), [tuningId]);
 
+  const toneOptions = useMemo<StudioSelectOption<GuitarToneId>[]>(
+    () =>
+      GUITAR_TONE_PRESETS.map((t) => ({
+        value: t.id,
+        label: t.name,
+        description: t.subtitle,
+      })),
+    [],
+  );
+
+  const tuningOptions = useMemo<StudioSelectOption<string>[]>(
+    () =>
+      TUNING_PRESETS.map((tp) => ({
+        value: tp.id,
+        label: tp.name,
+        triggerLabel: `${tp.name} (${tp.shortLabel})`,
+        badge: tp.shortLabel,
+        description: tp.description,
+      })),
+    [],
+  );
+
   useEffect(() => {
     const win = window as unknown as Record<string, unknown>;
     win.__verifyGuitarAudioPacks = async () => {
@@ -118,22 +141,42 @@ export default function App() {
     };
   }, []);
 
-  const handleTabSwitch = useCallback((nextTab: NavSectionId) => {
-    guitarAudio.stopAll();
-    setActiveTab(nextTab);
-  }, []);
+  const handleTabSwitch = useCallback(
+    (nextTab: NavSectionId) => {
+      guitarAudio.stopAll();
+      if (nextTab !== 'routine') {
+        routine.stopMetronome();
+      }
+      setActiveTab(nextTab);
+    },
+    [routine],
+  );
 
-  const handleJumpToScale = useCallback((rootId: string, scaleId: string) => {
-    guitarAudio.stopAll();
-    setScaleTarget({ rootId, scaleId });
-    setActiveTab('scales');
-  }, []);
+  const handleJumpToScale = useCallback(
+    (rootId: string, scaleId: string) => {
+      guitarAudio.stopAll();
+      routine.stopMetronome();
+      setScaleTarget({ rootId, scaleId });
+      setActiveTab('scales');
+    },
+    [routine],
+  );
 
-  const handleJumpToDegrees = useCallback((rootId: string, mode: KeyModeType) => {
+  const handleJumpToDegrees = useCallback(
+    (rootId: string, mode: KeyModeType) => {
+      guitarAudio.stopAll();
+      routine.stopMetronome();
+      setDegreeTarget({ rootId, mode });
+      setActiveTab('degrees');
+    },
+    [routine],
+  );
+
+  const handleOpenTuner = useCallback(() => {
     guitarAudio.stopAll();
-    setDegreeTarget({ rootId, mode });
-    setActiveTab('degrees');
-  }, []);
+    routine.stopMetronome();
+    setTunerOpen(true);
+  }, [routine]);
 
   return (
     <div className="min-h-screen studio-shell-bg flex flex-col">
@@ -194,53 +237,43 @@ export default function App() {
 
             {/* 全局实时音色 + 调弦 + 麦克风调音器 + 主音量 */}
             <div className="flex flex-wrap items-center gap-2 text-xs">
-              <div className="flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#12141B] px-2.5 py-1.5">
-                <Sliders className="h-3.5 w-3.5 text-[#D9A05B]" />
-                <select
-                  aria-label="选择吉他音色"
-                  value={toneId}
-                  onChange={(e) => setToneId(e.target.value as typeof toneId)}
-                  className="bg-transparent text-xs font-medium text-[#ECEFF5] outline-none cursor-pointer"
-                >
-                  {GUITAR_TONE_PRESETS.map((t) => (
-                    <option key={t.id} value={t.id} className="bg-[#12141A] text-[#F5F3EE]">
-                      {t.name}
-                    </option>
-                  ))}
-                </select>
-                <span
-                  title={isCurrentPackReady ? '本地真实多采样已就绪' : '点击发声即自动载入真实多采样'}
-                  className={`h-2 w-2 rounded-full ${
-                    isCurrentPackReady ? 'bg-[#4E9A7E]' : 'bg-[#D9A05B]/60'
-                  }`}
-                />
-              </div>
+              <StudioSelect
+                ariaLabel="选择吉他音色"
+                value={toneId}
+                options={toneOptions}
+                onChange={setToneId}
+                leadingIcon={<Sliders className="h-3.5 w-3.5 text-[#D9A05B]" />}
+                trailingAdornment={
+                  <span
+                    title={isCurrentPackReady ? '本地真实多采样已就绪' : '点击发声即自动载入真实多采样'}
+                    className={`h-2 w-2 rounded-full ${
+                      isCurrentPackReady ? 'bg-[#4E9A7E]' : 'bg-[#D9A05B]/60'
+                    }`}
+                  />
+                }
+                menuMinWidth={270}
+              />
 
-              <div className="flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#12141B] px-2.5 py-1.5">
-                <select
-                  aria-label="选择吉他调弦"
-                  value={tuningId}
-                  onChange={(e) => setTuningId(e.target.value)}
-                  className="bg-transparent font-mono-num text-xs font-medium text-[#F4CE97] outline-none cursor-pointer"
-                >
-                  {TUNING_PRESETS.map((tp) => (
-                    <option key={tp.id} value={tp.id} className="bg-[#12141A] text-[#F5F3EE]">
-                      {tp.name} ({tp.shortLabel})
-                    </option>
-                  ))}
-                </select>
-              </div>
+              <StudioSelect
+                ariaLabel="选择吉他调弦"
+                value={tuningId}
+                options={tuningOptions}
+                onChange={setTuningId}
+                tone="gold-text"
+                mono
+                menuMinWidth={290}
+              />
 
               <button
                 type="button"
-                onClick={() => setTunerOpen(true)}
+                onClick={handleOpenTuner}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#12141B] px-2.5 py-1.5 text-xs font-medium text-[#E5EAF2] transition hover:border-[#D9A05B]/55 hover:text-[#F5CE93] cursor-pointer"
               >
                 <AudioWaveform className="h-3.5 w-3.5 text-[#D9A05B]" />
                 <span>调音器</span>
               </button>
 
-              <div className="hidden 2xl:flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#12141B] px-2.5 py-1.5">
+              <div className="hidden sm:flex items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#12141B] px-2.5 py-1.5">
                 <Volume2 className="h-3.5 w-3.5 text-[#9BA3B4]" />
                 <input
                   type="range"
@@ -250,7 +283,7 @@ export default function App() {
                   step={0.02}
                   value={volume}
                   onChange={(e) => setVolume(Number(e.target.value))}
-                  className="w-14 accent-[#D9A05B] cursor-pointer"
+                  className="w-16 accent-[#D9A05B] cursor-pointer"
                 />
               </div>
             </div>
@@ -278,6 +311,8 @@ export default function App() {
           {activeTab === 'styles' && (
             <MasterStylesView
               tuning={tuning}
+              toneId={toneId}
+              shortcutsDisabled={tunerOpen}
               onChangeTuning={setTuningId}
               onChangeTone={setToneId}
               onJumpToScale={handleJumpToScale}
@@ -307,32 +342,45 @@ export default function App() {
         </Suspense>
       </main>
 
-      {/* 跨模块悬浮倒计时微条（仅当练习日程计时运行中且位于其他模块时展示） */}
-      {routine.isRunning && activeTab !== 'routine' && routine.activeBlock && (
-        <div className="fixed bottom-5 right-5 z-40 flex items-center gap-3 rounded-2xl border border-[#D9A05B]/45 bg-[#12151E]/95 px-4 py-2.5 shadow-2xl shadow-black/70 backdrop-blur-md">
-          <div className="h-2 w-2 rounded-full bg-[#D9A05B] animate-pulse" />
-          <button
-            type="button"
-            onClick={() => handleTabSwitch('routine')}
-            className="text-left cursor-pointer"
+      {/* 跨模块悬浮倒计时微条（运行中或已暂停在半途时均保留可见，自动避让大师工坊底部悬浮播放条） */}
+      {activeTab !== 'routine' &&
+        routine.activeBlock &&
+        (routine.isRunning ||
+          (routine.secondsLeft > 0 &&
+            routine.secondsLeft < routine.activeBlock.durationMinutes * 60)) && (
+          <div
+            className={`fixed right-5 z-40 flex items-center gap-3 rounded-2xl border border-[#D9A05B]/45 bg-[#12151E]/95 px-4 py-2.5 shadow-2xl shadow-black/70 backdrop-blur-md ${
+              activeTab === 'styles' ? 'bottom-28 sm:bottom-24' : 'bottom-5'
+            }`}
           >
-            <div className="text-[11px] font-semibold text-[#F5F3EE] max-w-[180px] truncate">
-              {routine.activeBlock.title}
-            </div>
-            <div className="font-mono-num text-xs text-[#D9A05B]">
-              剩余 {formatMiniClock(routine.secondsLeft)}
-            </div>
-          </button>
-          <button
-            type="button"
-            onClick={routine.toggleTimer}
-            title="暂停/继续计时"
-            className="rounded-lg border border-white/10 bg-white/[0.06] p-1.5 text-[#F5F3EE] hover:border-[#D9A05B] cursor-pointer"
-          >
-            {routine.isRunning ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-          </button>
-        </div>
-      )}
+            <div
+              className={`h-2 w-2 rounded-full ${
+                routine.isRunning ? 'bg-[#D9A05B] animate-pulse' : 'bg-[#8E96A8]'
+              }`}
+            />
+            <button
+              type="button"
+              onClick={() => handleTabSwitch('routine')}
+              className="text-left cursor-pointer"
+            >
+              <div className="text-[11px] font-semibold text-[#F5F3EE] max-w-[180px] truncate">
+                {routine.activeBlock.title}
+              </div>
+              <div className="font-mono-num text-xs text-[#D9A05B]">
+                {routine.isRunning ? '剩余 ' : '已暂停 '}
+                {formatMiniClock(routine.secondsLeft)}
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={routine.toggleTimer}
+              title={routine.isRunning ? '暂停计时' : '继续计时'}
+              className="rounded-lg border border-white/10 bg-white/[0.06] p-1.5 text-[#F5F3EE] hover:border-[#D9A05B] cursor-pointer"
+            >
+              {routine.isRunning ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+            </button>
+          </div>
+        )}
 
       {/* 麦克风实时校音器与声学自检弹窗 */}
       <TunerCalibrationModal

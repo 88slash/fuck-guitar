@@ -9,9 +9,10 @@
  */
 
 import React, { useMemo } from 'react';
-import { Repeat } from 'lucide-react';
+import { Play, Repeat } from 'lucide-react';
 import {
   FLAT_DISPLAY_NAMES,
+  midiToNoteName,
   mod12,
   SHARP_DISPLAY_NAMES,
 } from '../core/music-theory';
@@ -25,12 +26,16 @@ interface FullSongTablatureProps {
   tuningShiftSemitones: number;
   /** 当前全局播放拍数（null 表示未播放） */
   currentBeat: number | null;
-  /** 当前高亮音符在 song.notes 中的全局索引 */
-  activeNoteIndex: number | null;
+  /** 当前高亮音符在 song.notes 中的全局索引（单音兼容） */
+  activeNoteIndex?: number | null;
+  /** 支持同拍双音/和弦同时高亮的全局索引集合 */
+  activeNoteIndices?: readonly number[] | ReadonlySet<number> | null;
   /** 当前 A-B 循环起止小节（1-based，含首尾） */
   loopRangeBars: [number, number];
   /** 设置循环小节区间 */
   onChangeLoopBars: (range: [number, number]) => void;
+  /** 一键单练并立即从该行起播 */
+  onSoloRowPlay?: (range: [number, number]) => void;
   /** 点击某小节头定位播放 */
   onSeekToBar: (barNumber: number) => void;
   /** 点击单个音符慢听 */
@@ -66,37 +71,52 @@ export const FullSongTablature: React.FC<FullSongTablatureProps> = React.memo(
     tuning,
     tuningShiftSemitones,
     currentBeat,
-    activeNoteIndex,
+    activeNoteIndex = null,
+    activeNoteIndices = null,
     loopRangeBars,
     onChangeLoopBars,
+    onSoloRowPlay,
     onSeekToBar,
     onNoteClick,
   }) {
     const barsPerRow = 4;
-    const beatsPerBar = 4;
+    const beatsPerBar = song.beatsPerBar ?? 4;
     const rowBeats = barsPerRow * beatsPerBar;
     const chordNames = tuning.preferFlats ? FLAT_DISPLAY_NAMES : SHARP_DISPLAY_NAMES;
-    const stringLabels =
-      tuning.id === 'eb-standard'
-        ? ['e♭', 'B♭', 'G♭', 'D♭', 'A♭', 'E♭']
-        : ['e', 'B', 'G', 'D', 'A', 'E'];
 
-    // 预计算每个小节的实响和弦名与罗马级数
-    const barChords = useMemo(() => {
-      const result: { barNumber: number; symbol: string; roman: string }[] = [];
-      let barCursor = 1;
-      for (const ch of song.backingChords) {
-        const barsCount = Math.max(1, Math.round(ch.beats / beatsPerBar));
+    // 按当前调弦动态推导 6 根弦名（1 弦小写区分高音弦，兼容 Standard / Eb / Drop D / Open G / DADGAD）
+    const stringLabels = useMemo(
+      () =>
+        tuning.openMidisHighToLow.map((midi, idx) => {
+          const name = midiToNoteName(midi, tuning.preferFlats, true).replace(/\d+$/, '');
+          return idx === 0 ? `${name[0].toLowerCase()}${name.slice(1)}` : name;
+        }),
+      [tuning.openMidisHighToLow, tuning.preferFlats],
+    );
+
+    const activeIndexSet = useMemo(() => {
+      const set = new Set<number>();
+      if (activeNoteIndex !== null && activeNoteIndex !== undefined) set.add(activeNoteIndex);
+      if (activeNoteIndices) {
+        for (const i of activeNoteIndices) set.add(i);
+      }
+      return set;
+    }, [activeNoteIndex, activeNoteIndices]);
+
+    // 预计算每个和弦段的精确起止拍（支持 1 小节内多和弦与 3/4、6/8 等非 4 拍小节）
+    const chordSegments = useMemo(() => {
+      let beatCursor = 0;
+      return song.backingChords.map((ch) => {
+        const startBeat = beatCursor;
+        const endBeat = beatCursor + ch.beats;
+        beatCursor = endBeat;
         const actualPc = mod12(ch.rootPcStandard + tuningShiftSemitones);
         const symbol = `${chordNames[actualPc]}${QUALITY_SHORT[ch.quality] ?? ''}`;
-        for (let b = 0; b < barsCount; b++) {
-          result.push({ barNumber: barCursor++, symbol, roman: ch.roman });
-        }
-      }
-      return result;
+        return { startBeat, endBeat, symbol, roman: ch.roman };
+      });
     }, [song.backingChords, tuningShiftSemitones, chordNames]);
 
-    // 将音符按 4 小节一行切分，同时保留全局索引便于高亮与点击回调
+    // 将音符与和弦按每行 4 小节切分，同时保留全局索引便于高亮与点击回调
     const rows = useMemo(() => {
       const rowCount = Math.ceil(song.totalBars / barsPerRow);
       return Array.from({ length: rowCount }, (_, rIdx) => {
@@ -109,7 +129,24 @@ export const FullSongTablature: React.FC<FullSongTablatureProps> = React.memo(
         );
         const rowNotes = song.notes
           .map((note, globalIdx) => ({ note, globalIdx }))
-          .filter(({ note }) => note.beat >= startBeat && note.beat < endBeat);
+          .filter(({ note }) => note.beat >= startBeat - 0.001 && note.beat < endBeat - 0.001);
+
+        // 将本行内每一个小节切成独立的 bar 元数据，并附带落在该小节内的和弦切片
+        const bars = Array.from({ length: endBar - startBar + 1 }, (_, bIdx) => {
+          const barNumber = startBar + bIdx;
+          const bStart = (barNumber - 1) * beatsPerBar;
+          const bEnd = barNumber * beatsPerBar;
+          const slices = chordSegments
+            .filter((seg) => seg.endBeat > bStart + 0.001 && seg.startBeat < bEnd - 0.001)
+            .map((seg) => ({
+              startBeat: Math.max(bStart, seg.startBeat),
+              endBeat: Math.min(bEnd, seg.endBeat),
+              symbol: seg.symbol,
+              roman: seg.roman,
+              isContinuation: seg.startBeat < bStart - 0.001,
+            }));
+          return { barNumber, startBeat: bStart, endBeat: bEnd, slices };
+        });
 
         return {
           rowIndex: rIdx,
@@ -118,11 +155,11 @@ export const FullSongTablature: React.FC<FullSongTablatureProps> = React.memo(
           startBeat,
           endBeat,
           section,
-          bars: barChords.slice(startBar - 1, endBar),
+          bars,
           notes: rowNotes,
         };
       });
-    }, [song, barChords]);
+    }, [song, beatsPerBar, chordSegments]);
 
     // SVG 每行统一坐标系
     const viewWidth = 1180;
@@ -214,13 +251,25 @@ export const FullSongTablature: React.FC<FullSongTablatureProps> = React.memo(
                       <span className="text-[11px] text-[#9BA3B4]">{row.section.focusTip}</span>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onChangeLoopBars([row.startBar, row.endBar])}
-                    className="rounded-md border border-white/10 bg-white/[0.03] px-2 py-0.5 text-[11px] text-[#B8C0CF] hover:border-[#D9A05B]/60 hover:text-[#F5CE93] cursor-pointer"
-                  >
-                    单练本行 ({row.startBar}–{row.endBar})
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    {onSoloRowPlay && (
+                      <button
+                        type="button"
+                        onClick={() => onSoloRowPlay([row.startBar, row.endBar])}
+                        className="inline-flex items-center gap-1 rounded-md border border-[#D9A05B]/45 bg-[#D9A05B]/15 px-2.5 py-0.5 text-[11px] font-medium text-[#F5CE93] hover:bg-[#D9A05B]/28 cursor-pointer"
+                      >
+                        <Play className="h-2.5 w-2.5 fill-current" />
+                        循环播放本行
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onChangeLoopBars([row.startBar, row.endBar])}
+                      className="rounded-md border border-white/10 bg-white/[0.03] px-2 py-0.5 text-[11px] text-[#B8C0CF] hover:border-[#D9A05B]/60 hover:text-[#F5CE93] cursor-pointer"
+                    >
+                      仅设区间 ({row.startBar}–{row.endBar})
+                    </button>
+                  </div>
                 </div>
 
                 {/* 4 小节 SVG 谱面 */}
@@ -231,15 +280,14 @@ export const FullSongTablature: React.FC<FullSongTablatureProps> = React.memo(
                     role="img"
                     aria-label={`第 ${row.startBar} 到 ${row.endBar} 小节六线谱`}
                   >
-                    {/* 小节顶部可点击和弦条 */}
-                    {row.bars.map((bar, bIdx) => {
-                      const barStartBeat = row.startBeat + bIdx * beatsPerBar;
-                      const x1 = beatToX(barStartBeat);
-                      const x2 = beatToX(barStartBeat + beatsPerBar);
+                    {/* 小节顶部可点击和弦条（精准支持一小节内单和弦或多和弦切片） */}
+                    {row.bars.map((bar) => {
+                      const barX1 = beatToX(bar.startBeat);
+                      const barX2 = beatToX(bar.endBeat);
                       const isCurrentBar =
                         currentBeat !== null &&
-                        currentBeat >= barStartBeat &&
-                        currentBeat < barStartBeat + beatsPerBar;
+                        currentBeat >= bar.startBeat &&
+                        currentBeat < bar.endBeat;
                       const inLoop =
                         bar.barNumber >= loopRangeBars[0] && bar.barNumber <= loopRangeBars[1];
 
@@ -250,9 +298,9 @@ export const FullSongTablature: React.FC<FullSongTablatureProps> = React.memo(
                           className="cursor-pointer group"
                         >
                           <rect
-                            x={x1 + 2}
+                            x={barX1 + 2}
                             y={10}
-                            width={Math.max(20, x2 - x1 - 4)}
+                            width={Math.max(20, barX2 - barX1 - 4)}
                             height={24}
                             rx={6}
                             fill={
@@ -270,7 +318,7 @@ export const FullSongTablature: React.FC<FullSongTablatureProps> = React.memo(
                             className="group-hover:stroke-[#D9A05B]"
                           />
                           <text
-                            x={x1 + 10}
+                            x={barX1 + 9}
                             y={26}
                             className="font-mono-num"
                             fontSize="10.5"
@@ -278,26 +326,48 @@ export const FullSongTablature: React.FC<FullSongTablatureProps> = React.memo(
                           >
                             {bar.barNumber}
                           </text>
-                          <text
-                            x={x1 + 30}
-                            y={26}
-                            className="font-mono-num"
-                            fontSize="12"
-                            fontWeight="700"
-                            fill={isCurrentBar ? '#FFE2B3' : '#D9A05B'}
-                          >
-                            {bar.symbol}
-                          </text>
-                          <text
-                            x={x2 - 10}
-                            y={26}
-                            textAnchor="end"
-                            className="font-mono-num"
-                            fontSize="10.5"
-                            fill="#8E96A8"
-                          >
-                            {bar.roman}
-                          </text>
+                          {bar.slices.map((slice, sIdx) => {
+                            const sx1 = beatToX(slice.startBeat);
+                            const sx2 = beatToX(slice.endBeat);
+                            const showRoman = bar.slices.length === 1;
+                            const labelX = sIdx === 0 ? barX1 + 28 : sx1 + 6;
+                            return (
+                              <g key={`bar-${bar.barNumber}-sl-${sIdx}`}>
+                                {sIdx > 0 && (
+                                  <line
+                                    x1={sx1}
+                                    y1={13}
+                                    x2={sx1}
+                                    y2={31}
+                                    stroke="rgba(255,255,255,0.12)"
+                                    strokeWidth={1}
+                                  />
+                                )}
+                                <text
+                                  x={labelX}
+                                  y={26}
+                                  className="font-mono-num"
+                                  fontSize={bar.slices.length > 1 ? '11' : '12'}
+                                  fontWeight="700"
+                                  fill={isCurrentBar ? '#FFE2B3' : '#D9A05B'}
+                                >
+                                  {slice.symbol}
+                                </text>
+                                {showRoman && (
+                                  <text
+                                    x={sx2 - 10}
+                                    y={26}
+                                    textAnchor="end"
+                                    className="font-mono-num"
+                                    fontSize="10.5"
+                                    fill="#8E96A8"
+                                  >
+                                    {slice.roman}
+                                  </text>
+                                )}
+                              </g>
+                            );
+                          })}
                         </g>
                       );
                     })}
@@ -365,7 +435,7 @@ export const FullSongTablature: React.FC<FullSongTablatureProps> = React.memo(
                     {row.notes.map(({ note, globalIdx }) => {
                       const x = beatToX(note.beat) + 11;
                       const y = stringToY(note.stringNumber);
-                      const isActive = activeNoteIndex === globalIdx;
+                      const isActive = activeIndexSet.has(globalIdx);
                       const hasBend =
                         note.articulation === 'bend' ||
                         note.articulation === 'bend-release' ||
@@ -460,6 +530,20 @@ export const FullSongTablature: React.FC<FullSongTablatureProps> = React.memo(
                               fill="#7EB0E6"
                             >
                               {note.articulation === 'hammer' ? 'H' : 'P'}
+                            </text>
+                          )}
+
+                          {note.articulation === 'palm-mute' && (
+                            <text
+                              x={x}
+                              y={topStringY - 22}
+                              textAnchor="middle"
+                              className="font-mono-num"
+                              fontSize="8"
+                              fontWeight="700"
+                              fill="#9EA7B8"
+                            >
+                              P.M.
                             </text>
                           )}
 
